@@ -2296,13 +2296,13 @@ export function animateBlockyRunner(
     return;
   }
 
-  // 'normal' = relaxed steady jog; 'boost' = energetic fast sprint
+  // 'normal' = brisk athletic run (2x faster); 'boost' = turbo sprint
   const isBoost = mode === 'boost';
-  const freq = isBoost ? 16.5 : 7.4;
-  const amp = isBoost ? 1.08 : 0.62;
-  const lean = isBoost ? 0.28 : 0.09;
-  const bounce = isBoost ? 0.12 : 0.045;
-  const armRatio = isBoost ? 0.95 : 0.84;
+  const freq = isBoost ? 25.0 : 13.5;
+  const amp = isBoost ? 1.24 : 0.86;
+  const lean = isBoost ? 0.34 : 0.16;
+  const bounce = isBoost ? 0.15 : 0.08;
+  const armRatio = isBoost ? 0.98 : 0.88;
 
   const swing = Math.sin(t * freq) * amp;
   rig.bodyPivot.position.y = Math.abs(Math.sin(t * freq)) * bounce;

@@ -44,6 +44,14 @@ import {
   formatScoreValue,
 } from '../utils/matchScaling';
 import {
+  isFirestoreQuotaError,
+  subscribeFirestoreQuotaState,
+} from '../firebase';
+import {
+  isRelayConnected,
+  subscribeRelayConnection,
+} from '../services/liveRelayClient';
+import {
   calibrateServerClock,
   cancelParticipantPositionSync,
   commitParticipantAnswer,
@@ -94,6 +102,7 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
 
   const [toast, setToast] = useState<{ kind: 'boost' | 'penalty' | 'finish'; text: string } | null>(null);
   const [wsConnected, setWsConnected] = useState(true);
+  const [quotaPaused, setQuotaPaused] = useState(false);
   const [muted, setMuted] = useState(soundEngine.muted);
   const [volume, setVolume] = useState(soundEngine.volume);
   const [musicEnabled, setMusicEnabled] = useState(soundEngine.musicEnabled);
@@ -123,10 +132,28 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  // Subscribe to Firestore live room + participants in real time
+  // Track global quota state & relay connectivity calmly without interrupting gameplay
+  useEffect(() => {
+    const unsubQuota = subscribeFirestoreQuotaState((exhausted) => {
+      setQuotaPaused(exhausted);
+    });
+    const unsubRelayConn = subscribeRelayConnection((connected) => {
+      if (connected) {
+        setWsConnected(true);
+      }
+    });
+    return () => {
+      unsubQuota();
+      unsubRelayConn();
+    };
+  }, []);
+
+  // Subscribe to WS-first live room + hybrid participants sync
   useEffect(() => {
     calibrateServerClock().catch(() => {});
     const unsub = subscribeLiveRoom(session.roomCode, {
+      mode: 'student',
+      localParticipantId: session.participantId,
       onRoom: (nextRoom) => {
         if (!nextRoom) return;
         setWsConnected(true);
@@ -182,8 +209,17 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
         lastHudSyncRef.current = performance.now();
         setPlayers(projected);
       },
-      onError: () => {
-        setWsConnected(false);
+      onError: (err) => {
+        if (isFirestoreQuotaError(err)) {
+          setQuotaPaused(true);
+          if (isRelayConnected()) {
+            setWsConnected(true);
+            return;
+          }
+        }
+        if (!isRelayConnected()) {
+          setWsConnected(false);
+        }
       },
     });
 
@@ -320,10 +356,15 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
                 showToast('finish', `GARIS FINISH! POSISI #${finishRank}`);
               }
             })
-            .catch(() => {
-              rawParticipantsRef.current = prevRawList;
-              liveVersionRef.current += 1;
-              finishingSyncRef.current = false;
+            .catch((err) => {
+              // Keep optimistic + WS relay finished state intact on quota exhaustion so students aren't trapped in retry loops
+              if (isFirestoreQuotaError(err)) {
+                setQuotaPaused(true);
+                return;
+              }
+              window.setTimeout(() => {
+                finishingSyncRef.current = false;
+              }, 5000);
             });
         }
       }
@@ -457,12 +498,25 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
         setQuestionsCompleted(true);
       }
 
+      const isCheckpointOrFinal =
+        (question.index + 1) % 5 === 0 || question.index + 1 >= r.questionCount;
+
       try {
-        await commitParticipantAnswer(r.roomCode, localRaw.id, prepared.updatePayload);
-      } catch {
-        // Roll back only if Firestore write fails
-        rawParticipantsRef.current = prevRawList;
-        submittedQuestionIndicesRef.current.delete(question.index);
+        await commitParticipantAnswer(r.roomCode, localRaw.id, prepared.updatePayload, {
+          deferFirestore: !isCheckpointOrFinal,
+          participantSnapshot: prepared.nextParticipant,
+        });
+      } catch (err) {
+        // Keep optimistic + WS live progress on quota/network interruption so students never get stuck on answered questions
+        if (isFirestoreQuotaError(err)) {
+          setQuotaPaused(true);
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/permission-denied|invalid-argument/i.test(msg)) {
+          rawParticipantsRef.current = prevRawList;
+          submittedQuestionIndicesRef.current.delete(question.index);
+        }
       }
     },
     [session.participantId, showToast]
@@ -668,13 +722,18 @@ export function StudentRaceView({ session, onPlayAgain, onReturnLobby }: Student
         />
       </div>
 
-      {/* Reconnect Banner if network drops */}
-      {!wsConnected && (
+      {/* Reconnect Banner if network drops, or calm notice when running on WS live relay during Firestore quota cap */}
+      {!wsConnected ? (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold flex items-center gap-2 shadow-lg">
           <WifiOff className="w-4 h-4" />
           <span>Koneksi terputus — menyambungkan ulang ke server...</span>
         </div>
-      )}
+      ) : quotaPaused ? (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-4 py-1.5 rounded-xl bg-[#0F2957]/95 border border-amber-400/40 text-amber-200 text-xs font-semibold flex items-center gap-2 shadow-lg">
+          <Zap className="w-3.5 h-3.5 text-[#FACC15]" />
+          <span>Mode Relay Live aktif — pertandingan tetap berjalan lancar</span>
+        </div>
+      ) : null}
 
       {/* Initial Room Connection 3D Loading */}
       {!room && (

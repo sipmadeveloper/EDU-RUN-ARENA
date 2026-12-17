@@ -134,6 +134,57 @@ export async function signInWithGoogleDrive(): Promise<{
   return { user, accessToken };
 }
 
+// ==================== FIRESTORE QUOTA CIRCUIT BREAKER ====================
+
+let firestoreQuotaExhaustedUntilMs = 0;
+let firestoreQuotaLastReason: string | null = null;
+const quotaStateListeners = new Set<(exhausted: boolean, reason: string | null) => void>();
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  return /Quota exceeded|resource-exhausted/i.test(raw);
+}
+
+export function isFirestoreQuotaExhausted(): boolean {
+  return Date.now() < firestoreQuotaExhaustedUntilMs;
+}
+
+export function getFirestoreQuotaReason(): string | null {
+  return isFirestoreQuotaExhausted() ? firestoreQuotaLastReason : null;
+}
+
+export function markFirestoreQuotaExhausted(reason?: string): void {
+  const nextUntil = Date.now() + 15 * 60 * 1000;
+  const wasActive = isFirestoreQuotaExhausted();
+  firestoreQuotaExhaustedUntilMs = Math.max(firestoreQuotaExhaustedUntilMs, nextUntil);
+  if (reason) {
+    firestoreQuotaLastReason = reason;
+  }
+  if (!wasActive) {
+    for (const listener of quotaStateListeners) {
+      try {
+        listener(true, firestoreQuotaLastReason);
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+}
+
+export function subscribeFirestoreQuotaState(
+  listener: (exhausted: boolean, reason: string | null) => void
+): () => void {
+  quotaStateListeners.add(listener);
+  try {
+    listener(isFirestoreQuotaExhausted(), getFirestoreQuotaReason());
+  } catch {
+    // ignore listener error
+  }
+  return () => {
+    quotaStateListeners.delete(listener);
+  };
+}
+
 // ==================== FIRESTORE ERROR HANDLING ====================
 
 export enum OperationType {
@@ -167,8 +218,12 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const errMessage = error instanceof Error ? error.message : String(error);
+  if (isFirestoreQuotaError(errMessage)) {
+    markFirestoreQuotaExhausted(errMessage);
+  }
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errMessage,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -216,12 +271,16 @@ export function formatFriendlyFirestoreError(err: unknown): string {
 
 let connectionTested = false;
 export async function testConnection(): Promise<boolean> {
-  if (connectionTested) return true;
+  if (connectionTested || isFirestoreQuotaExhausted()) return true;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExhausted(error instanceof Error ? error.message : String(error));
+      return false;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
       return false;

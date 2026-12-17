@@ -1,8 +1,9 @@
 export const MAX_MATCH_SCORE = 100;
 export const QUESTIONS_PER_LAP = 5;
 export const SECONDS_BETWEEN_QUESTION_GATES = 120;
-export const DEFAULT_BASE_SPEED = 3;
-export const TRACK_UNITS_PER_QUESTION = DEFAULT_BASE_SPEED * SECONDS_BETWEEN_QUESTION_GATES;
+export const CANONICAL_TRACK_REFERENCE_SPEED = 3;
+export const DEFAULT_BASE_SPEED = 6;
+export const TRACK_UNITS_PER_QUESTION = CANONICAL_TRACK_REFERENCE_SPEED * SECONDS_BETWEEN_QUESTION_GATES;
 
 export function calcTotalLaps(questionCount: number): number {
   const safeCount = Math.max(1, Math.round(questionCount || 1));
@@ -42,15 +43,14 @@ export function calcScoreFromCorrect(correctCount: number, questionCount: number
 }
 
 /**
- * Computes track length so that the distance between consecutive question gates
- * takes SECONDS_BETWEEN_QUESTION_GATES (120s) to traverse at the relaxed baseSpeed.
+ * Computes canonical track length in track meters (360m per gate segment)
+ * so increasing baseSpeed directly accelerates character movement along the 3D oval.
  */
-export function calcTrackLength(questionCount: number, baseSpeed = DEFAULT_BASE_SPEED): number {
+export function calcTrackLength(questionCount: number, _baseSpeed = DEFAULT_BASE_SPEED): number {
   const safeCount = Math.max(1, Math.round(questionCount || 1));
-  const safeSpeed = Number.isFinite(baseSpeed) && baseSpeed > 0 ? baseSpeed : DEFAULT_BASE_SPEED;
   const totalLaps = calcTotalLaps(safeCount);
   const gatesOnLap = calcGatesPerLap(safeCount);
-  return Math.round(totalLaps * (gatesOnLap + 1) * safeSpeed * SECONDS_BETWEEN_QUESTION_GATES);
+  return Math.round(totalLaps * (gatesOnLap + 1) * TRACK_UNITS_PER_QUESTION);
 }
 
 export function formatScoreValue(value: number): string {

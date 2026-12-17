@@ -2,8 +2,10 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -14,7 +16,12 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreQuotaExhausted,
+  OperationType,
+} from '../firebase';
 import type {
   AnswerReviewItem,
   AvatarConfig,
@@ -45,9 +52,11 @@ import {
   type ExcelRoomMeta,
 } from './browserExcelExport';
 import {
+  isRelayConnected,
   publishRelayParticipantPatch,
   publishRelayRoomPatch,
   setGlobalRelayClockHandler,
+  subscribeRelayConnection,
   subscribeRelayRoom,
   type LiveRelayParticipantPatch,
   type LiveRelayRoomPatch,
@@ -56,8 +65,8 @@ import {
   POSITION_RATE_LIMIT_CONFIG,
   cancelParticipantPositionSync,
   clearRoomPositionSync,
+  hasMeaningfulPositionDelta,
   markAuthoritativeParticipantWrite,
-  scheduleRateLimitedPositionWrite,
   type PositionSyncSnapshot,
   type RateLimitScheduleResult,
 } from './firebasePositionRateLimiter';
@@ -407,7 +416,7 @@ function sanitizeRoomSettings(input?: Partial<RoomSettings>): RoomSettings {
     questionCount: clampInt(input?.questionCount, 1, 50, 10),
     maxPlayers: clampInt(input?.maxPlayers, 2, 30, 30),
     timePerQuestion: clampInt(input?.timePerQuestion, 5, 120, 20),
-    baseSpeed: clampNum(input?.baseSpeed, 1.5, 15, 3),
+    baseSpeed: clampNum(input?.baseSpeed, 1.5, 24, 6),
     boostDuration: clampInt(input?.boostDuration, 3, 60, 15),
     penaltyDuration: clampInt(input?.penaltyDuration, 5, 60, 30),
     allowShortAnswer: Boolean(input?.allowShortAnswer),
@@ -569,6 +578,13 @@ function parseParticipantDoc(id: string, data: Record<string, unknown>): LiveFir
   };
 }
 
+function getEffectiveRoomStatus(r: LiveFirebaseRoom, nowMs = getSyncedNowMs()): RoomStatus {
+  if (r.status === 'countdown' && r.startedAtMs > 0 && nowMs >= r.startedAtMs) {
+    return 'playing';
+  }
+  return r.status;
+}
+
 function toRoomSummary(r: LiveFirebaseRoom): RoomSummary {
   return {
     id: r.roomCode,
@@ -579,7 +595,7 @@ function toRoomSummary(r: LiveFirebaseRoom): RoomSummary {
     teacherId: r.ownerId,
     teacherName: r.teacherName,
     schoolName: r.schoolName,
-    status: r.status,
+    status: getEffectiveRoomStatus(r),
     settings: r.settings,
     questionCount: r.questionCount,
     totalLaps: r.totalLaps,
@@ -590,6 +606,131 @@ function toRoomSummary(r: LiveFirebaseRoom): RoomSummary {
     startedAt: r.startedAtMs > 0 ? new Date(r.startedAtMs).toISOString() : undefined,
     finishedAt: r.finishedAtMs > 0 ? new Date(r.finishedAtMs).toISOString() : undefined,
   };
+}
+
+// ==================== ULTRA-FRUGAL MEMORY & SESSION CACHES ====================
+const roomCacheByCode = new Map<string, { room: LiveFirebaseRoom; cachedAtMs: number }>();
+const teacherRoomsCacheByOwner = new Map<string, { summaries: RoomSummary[]; cachedAtMs: number }>();
+const TEACHER_ROOMS_CACHE_TTL_MS = 15_000;
+const ROOM_DOC_REUSE_TTL_MS = 15_000;
+
+function cacheRoomDoc(room: LiveFirebaseRoom): void {
+  const code = normalizeRoomCode(room.roomCode);
+  if (code.length === 6) {
+    roomCacheByCode.set(code, { room, cachedAtMs: Date.now() });
+  }
+}
+
+function getFreshCachedRoomDoc(roomCode: string, maxAgeMs = ROOM_DOC_REUSE_TTL_MS): LiveFirebaseRoom | null {
+  const code = normalizeRoomCode(roomCode);
+  const hit = roomCacheByCode.get(code);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAtMs > maxAgeMs) return null;
+  return hit.room;
+}
+
+function invalidateTeacherRoomsCache(ownerId?: string): void {
+  if (ownerId) {
+    teacherRoomsCacheByOwner.delete(sanitizeDocId(ownerId));
+  } else {
+    teacherRoomsCacheByOwner.clear();
+  }
+}
+
+export interface LocalStudentProgressSnapshot {
+  participantId: string;
+  distance: number;
+  progress: number;
+  speed: number;
+  effectState: RunnerEffectState;
+  effectExpiresAt: number;
+  currentQuestionIndex: number;
+  answeredCount: number;
+  correctCount: number;
+  wrongCount: number;
+  unansweredCount: number;
+  score: number;
+  lastSyncMs: number;
+  answers: StoredAnswerRecord[];
+}
+
+function getLocalProgressKey(roomCode: string, participantId: string): string {
+  return `edurun_student_answers_v1_${normalizeRoomCode(roomCode)}_${sanitizeDocId(participantId)}`;
+}
+
+export function saveLocalStudentProgress(
+  roomCode: string,
+  participant: LiveFirebaseParticipant
+): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const snap: LocalStudentProgressSnapshot = {
+      participantId: participant.id,
+      distance: participant.distance,
+      progress: participant.progress,
+      speed: participant.speed,
+      effectState: participant.effectState,
+      effectExpiresAt: participant.effectExpiresAt,
+      currentQuestionIndex: participant.currentQuestionIndex,
+      answeredCount: participant.answeredCount,
+      correctCount: participant.correctCount,
+      wrongCount: participant.wrongCount,
+      unansweredCount: participant.unansweredCount,
+      score: participant.score,
+      lastSyncMs: participant.lastSyncMs,
+      answers: participant.answers.slice(0, 50),
+    };
+    sessionStorage.setItem(getLocalProgressKey(roomCode, participant.id), JSON.stringify(snap));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function readLocalStudentProgress(
+  roomCode: string,
+  participantId: string
+): LocalStudentProgressSnapshot | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(getLocalProgressKey(roomCode, participantId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalStudentProgressSnapshot>;
+    if (!parsed || parsed.participantId !== participantId || !Array.isArray(parsed.answers)) {
+      return null;
+    }
+    return parsed as LocalStudentProgressSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function mergeLocalStudentSnapshot(
+  participant: LiveFirebaseParticipant,
+  localSnap: LocalStudentProgressSnapshot | null
+): LiveFirebaseParticipant {
+  if (!localSnap) return participant;
+  if (
+    localSnap.answeredCount > participant.answeredCount ||
+    localSnap.answers.length > participant.answers.length
+  ) {
+    return {
+      ...participant,
+      distance: Math.max(participant.distance, localSnap.distance),
+      progress: Math.max(participant.progress, localSnap.progress),
+      speed: participant.finishedAt ? 0 : localSnap.speed,
+      effectState: participant.finishedAt ? 'finished' : localSnap.effectState,
+      effectExpiresAt: participant.finishedAt ? 0 : localSnap.effectExpiresAt,
+      currentQuestionIndex: Math.max(participant.currentQuestionIndex, localSnap.currentQuestionIndex),
+      answeredCount: Math.max(participant.answeredCount, localSnap.answeredCount),
+      correctCount: Math.max(participant.correctCount, localSnap.correctCount),
+      wrongCount: Math.max(participant.wrongCount, localSnap.wrongCount),
+      unansweredCount: Math.max(participant.unansweredCount, localSnap.unansweredCount),
+      score: Math.max(participant.score, localSnap.score),
+      lastSyncMs: Math.max(participant.lastSyncMs, localSnap.lastSyncMs),
+      answers: localSnap.answers.length >= participant.answers.length ? localSnap.answers : participant.answers,
+    };
+  }
+  return participant;
 }
 
 // ==================== 1. TEACHER ROOM MANAGEMENT ====================
@@ -680,40 +821,61 @@ export async function createFirebaseRoom(params: {
 
   try {
     await setDoc(doc(db, 'rooms', roomCode), payload);
-    return parseRoomDoc(roomCode, {
+    const createdRoom = parseRoomDoc(roomCode, {
       ...payload,
       createdAt: Timestamp.now(),
       updatedAt: Timestamp.now(),
     });
+    cacheRoomDoc(createdRoom);
+    invalidateTeacherRoomsCache(cleanOwnerId);
+    return createdRoom;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
-export async function listTeacherRooms(ownerId: string): Promise<RoomSummary[]> {
+export async function listTeacherRooms(
+  ownerId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<RoomSummary[]> {
   const cleanOwnerId = sanitizeDocId(ownerId);
+  if (!options?.forceRefresh) {
+    const cached = teacherRoomsCacheByOwner.get(cleanOwnerId);
+    if (cached && Date.now() - cached.cachedAtMs <= TEACHER_ROOMS_CACHE_TTL_MS) {
+      return cached.summaries;
+    }
+  }
   const path = 'rooms';
   try {
-    const snap = await getDocs(query(collection(db, 'rooms'), where('ownerId', '==', cleanOwnerId)));
-    const rooms = snap.docs.map((d) => parseRoomDoc(d.id, d.data() as Record<string, unknown>));
+    const snap = await getDocs(
+      query(collection(db, 'rooms'), where('ownerId', '==', cleanOwnerId), limit(50))
+    );
+    const rooms = snap.docs.map((d) => {
+      const parsed = parseRoomDoc(d.id, d.data() as Record<string, unknown>);
+      cacheRoomDoc(parsed);
+      return parsed;
+    });
     rooms.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
 
-    // Fetch live participant count for active rooms (waiting/countdown/playing) so dashboard is always fresh
+    // Fetch lightweight server-side count (1 index read unit instead of 30 full docs) for up to 3 active rooms
+    let activeCountChecks = 0;
     const summaries = await Promise.all(
       rooms.map(async (rm) => {
-        if (rm.status !== 'finished') {
+        if (rm.status !== 'finished' && activeCountChecks < 3 && !isFirestoreQuotaExhausted()) {
+          activeCountChecks += 1;
           try {
-            const pSnap = await getDocs(
+            const countSnap = await getCountFromServer(
               query(collection(db, 'rooms', rm.roomCode, 'participants'), where('roomCode', '==', rm.roomCode))
             );
-            rm.participantCount = pSnap.size;
+            rm.participantCount = countSnap.data().count;
           } catch {
-            // fallback to cached count
+            // fallback to cached count on room doc
           }
         }
         return toRoomSummary(rm);
       })
     );
+    teacherRoomsCacheByOwner.set(cleanOwnerId, { summaries, cachedAtMs: Date.now() });
     return summaries;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -733,13 +895,15 @@ export async function startFirebaseRoom(roomCode: string, participantCount?: num
   const code = normalizeRoomCode(roomCode);
   const path = `rooms/${code}`;
   try {
-    const pSnap =
-      participantCount === undefined
-        ? await withFirestoreRetry(() =>
-            getDocs(query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code)))
-          )
-        : null;
-    const count = pSnap ? pSnap.size : clampInt(participantCount, 0, 30, 0);
+    let count = clampInt(participantCount, 0, 30, 0);
+    if (participantCount === undefined) {
+      const countSnap = await withFirestoreRetry(() =>
+        getCountFromServer(
+          query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
+        )
+      );
+      count = countSnap.data().count;
+    }
     if (count === 0) {
       throw new Error('Minimal harus ada 1 peserta di lobby sebelum memulai pertandingan.');
     }
@@ -767,6 +931,17 @@ export async function startFirebaseRoom(roomCode: string, participantCount?: num
         updatedAt: serverTimestamp(),
       })
     );
+    const cached = roomCacheByCode.get(code)?.room;
+    if (cached) {
+      cacheRoomDoc({
+        ...cached,
+        status: 'countdown',
+        countdownStartMs: now,
+        startedAtMs,
+        participantCount: count,
+      });
+    }
+    invalidateTeacherRoomsCache(cached?.ownerId);
   } catch (error) {
     if (error instanceof Error && error.message.includes('Minimal harus ada')) {
       throw error;
@@ -781,35 +956,115 @@ export async function activatePlayingFirebaseRoom(
   syncedStartedAtMs?: number
 ): Promise<void> {
   const code = normalizeRoomCode(roomCode);
-  const path = `rooms/${code}`;
   const cleanCount = clampInt(participantCount, 0, 30, 0);
-  try {
-    publishRelayRoomPatch(code, {
+  // Zero-quota WS transition: startedAtMs in Firestore already deterministically flips clients to 'playing'
+  publishRelayRoomPatch(code, {
+    status: 'playing',
+    participantCount: cleanCount,
+    ...(syncedStartedAtMs && syncedStartedAtMs > 0
+      ? { startedAtMs: Math.round(syncedStartedAtMs) }
+      : {}),
+  });
+  const cached = roomCacheByCode.get(code)?.room;
+  if (cached) {
+    cacheRoomDoc({
+      ...cached,
       status: 'playing',
       participantCount: cleanCount,
       ...(syncedStartedAtMs && syncedStartedAtMs > 0
         ? { startedAtMs: Math.round(syncedStartedAtMs) }
         : {}),
     });
-
-    markPendingClockWrite(path);
-    const updateData: Record<string, unknown> = {
-      status: 'playing',
-      participantCount: cleanCount,
-      updatedAt: serverTimestamp(),
-    };
-    if (syncedStartedAtMs && syncedStartedAtMs > 0) {
-      updateData.startedAtMs = Math.round(syncedStartedAtMs);
-    }
-    await withFirestoreRetry(() => updateDoc(doc(db, 'rooms', code), updateData));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function finishFirebaseRoom(roomCode: string): Promise<void> {
+function finalizeMatchStandingsAndBroadcastRelay(
+  code: string,
+  room: LiveFirebaseRoom | null | undefined,
+  rawList: LiveFirebaseParticipant[],
+  now: number
+) {
+  const participants = room
+    ? rawList.map((p) => projectParticipantPhysics(p, room, now))
+    : [...rawList];
+
+  const alreadyFinished = participants
+    .filter((p) => p.finishedAt && p.finishedAt > 0)
+    .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+  const unfinished = participants
+    .filter((p) => !p.finishedAt || p.finishedAt <= 0)
+    .sort((a, b) => b.progress - a.progress || b.score - a.score);
+
+  const finishOrder = [...alreadyFinished, ...unfinished];
+  const finishRankMap = new Map<string, number>();
+  finishOrder.forEach((p, idx) => finishRankMap.set(p.id, idx + 1));
+
+  const durationMap = new Map<string, number>();
+  for (const p of participants) {
+    if (p.durationMs && p.durationMs > 0) {
+      durationMap.set(p.id, Math.round(p.durationMs));
+    } else {
+      const startAnchor = p.startedAt || room?.startedAtMs || now;
+      durationMap.set(p.id, Math.max(0, Math.round(now - startAnchor)));
+    }
+  }
+
+  const byScore = [...participants].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+    const dA = durationMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+    const dB = durationMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+    if (dA !== dB) return dA - dB;
+    return (finishRankMap.get(a.id) ?? 999) - (finishRankMap.get(b.id) ?? 999);
+  });
+  const scoreRankMap = new Map<string, number>();
+  byScore.forEach((p, idx) => scoreRankMap.set(p.id, idx + 1));
+
+  for (const p of participants) {
+    publishRelayParticipantPatch(code, {
+      id: p.id,
+      roomCode: code,
+      effectState: 'finished',
+      speed: 0,
+      finishedAt: p.finishedAt && p.finishedAt > 0 ? Math.round(p.finishedAt) : now,
+      durationMs: durationMap.get(p.id) ?? 0,
+      finishRank: finishRankMap.get(p.id) ?? 1,
+      scoreRank: scoreRankMap.get(p.id) ?? 1,
+      lastSyncMs: now,
+    });
+  }
+
+  publishRelayRoomPatch(code, {
+    status: 'finished',
+    finishedAtMs: now,
+    participantCount: participants.length,
+  });
+
+  return { participants, durationMap, finishRankMap, scoreRankMap };
+}
+
+export async function finishFirebaseRoom(
+  roomCode: string,
+  fallbackContext?: {
+    room?: LiveFirebaseRoom | null;
+    participants?: LiveFirebaseParticipant[];
+  }
+): Promise<void> {
   const code = normalizeRoomCode(roomCode);
   const path = `rooms/${code}`;
+  const now = getSyncedNowMs();
+
+  if (isFirestoreQuotaExhausted()) {
+    finalizeMatchStandingsAndBroadcastRelay(
+      code,
+      fallbackContext?.room,
+      fallbackContext?.participants ?? [],
+      now
+    );
+    clearRoomPositionSync(code);
+    return;
+  }
+
   try {
     const roomRef = doc(db, 'rooms', code);
     const roomSnap = await getDoc(roomRef);
@@ -818,46 +1073,18 @@ export async function finishFirebaseRoom(roomCode: string): Promise<void> {
     if (room.status === 'finished') return;
 
     const pSnap = await getDocs(
-      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
+      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35))
     );
-    const now = getSyncedNowMs();
-    const participants = pSnap.docs.map((d) =>
-      projectParticipantPhysics(parseParticipantDoc(d.id, d.data() as Record<string, unknown>), room, now)
+    const firestoreParts = pSnap.docs.map((d) => parseParticipantDoc(d.id, d.data() as Record<string, unknown>));
+
+    // Merge with any fresher WS live participant state (e.g., if Firestore skipped writes near quota limit)
+    const fallbackById = new Map((fallbackContext?.participants ?? []).map((p) => [p.id, p]));
+    const rawParticipants = firestoreParts.map((fp) =>
+      mergeParticipantFromFirestore(fallbackById.get(fp.id), fp)
     );
 
-    // Assign finishRank to already-finished first (by finishedAt asc), then unfinished by progress desc
-    const alreadyFinished = participants
-      .filter((p) => p.finishedAt && p.finishedAt > 0)
-      .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
-    const unfinished = participants
-      .filter((p) => !p.finishedAt || p.finishedAt <= 0)
-      .sort((a, b) => b.progress - a.progress || b.score - a.score);
-
-    const finishOrder = [...alreadyFinished, ...unfinished];
-    const finishRankMap = new Map<string, number>();
-    finishOrder.forEach((p, idx) => finishRankMap.set(p.id, idx + 1));
-
-    const durationMap = new Map<string, number>();
-    for (const p of participants) {
-      if (p.durationMs && p.durationMs > 0) {
-        durationMap.set(p.id, Math.round(p.durationMs));
-      } else {
-        const startAnchor = p.startedAt || room.startedAtMs || now;
-        durationMap.set(p.id, Math.max(0, Math.round(now - startAnchor)));
-      }
-    }
-
-    // Compute scoreRank (score desc -> correctCount desc -> durationMs asc -> finishRank asc)
-    const byScore = [...participants].sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
-      const dA = durationMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
-      const dB = durationMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
-      if (dA !== dB) return dA - dB;
-      return (finishRankMap.get(a.id) ?? 999) - (finishRankMap.get(b.id) ?? 999);
-    });
-    const scoreRankMap = new Map<string, number>();
-    byScore.forEach((p, idx) => scoreRankMap.set(p.id, idx + 1));
+    const { participants, durationMap, finishRankMap, scoreRankMap } =
+      finalizeMatchStandingsAndBroadcastRelay(code, room, rawParticipants, now);
 
     // Update all participants in a single batch (Tier 1 rules allow teacher finalization)
     if (participants.length > 0) {
@@ -875,26 +1102,7 @@ export async function finishFirebaseRoom(roomCode: string): Promise<void> {
         });
       }
       await withFirestoreRetry(() => batch.commit());
-      for (const p of participants) {
-        publishRelayParticipantPatch(code, {
-          id: p.id,
-          roomCode: code,
-          effectState: 'finished',
-          speed: 0,
-          finishedAt: p.finishedAt && p.finishedAt > 0 ? Math.round(p.finishedAt) : now,
-          durationMs: durationMap.get(p.id) ?? 0,
-          finishRank: finishRankMap.get(p.id) ?? 1,
-          scoreRank: scoreRankMap.get(p.id) ?? 1,
-          lastSyncMs: now,
-        });
-      }
     }
-
-    publishRelayRoomPatch(code, {
-      status: 'finished',
-      finishedAtMs: now,
-      participantCount: participants.length,
-    });
 
     await withFirestoreRetry(() =>
       updateDoc(roomRef, {
@@ -904,9 +1112,30 @@ export async function finishFirebaseRoom(roomCode: string): Promise<void> {
         updatedAt: serverTimestamp(),
       })
     );
+    cacheRoomDoc({
+      ...room,
+      status: 'finished',
+      finishedAtMs: now,
+      participantCount: participants.length,
+    });
+    invalidateTeacherRoomsCache(room.ownerId);
     clearRoomPositionSync(code);
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    } catch (wrapped) {
+      if (isFirestoreQuotaExhausted() && fallbackContext?.participants) {
+        finalizeMatchStandingsAndBroadcastRelay(
+          code,
+          fallbackContext.room,
+          fallbackContext.participants,
+          now
+        );
+        clearRoomPositionSync(code);
+        return;
+      }
+      throw wrapped;
+    }
   }
 }
 
@@ -916,7 +1145,7 @@ export async function deleteFirebaseRoom(roomCode: string): Promise<void> {
   try {
     // Delete participant subcollection docs FIRST (rules check roomExists(roomCode)!)
     const pSnap = await getDocs(
-      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
+      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35))
     );
     if (!pSnap.empty) {
       const batch = writeBatch(db);
@@ -926,6 +1155,9 @@ export async function deleteFirebaseRoom(roomCode: string): Promise<void> {
       await batch.commit();
     }
     await deleteDoc(doc(db, 'rooms', code));
+    const cached = roomCacheByCode.get(code)?.room;
+    roomCacheByCode.delete(code);
+    invalidateTeacherRoomsCache(cached?.ownerId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -966,9 +1198,16 @@ export async function lookupPublicRoom(roomCode: string): Promise<{
       throw new Error('Kode room tidak ditemukan. Periksa kembali kode dari guru Anda.');
     }
     const room = parseRoomDoc(snap.id, snap.data() as Record<string, unknown>);
-    const pSnap = await getDocs(
-      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
-    );
+    cacheRoomDoc(room);
+    let participantCount = room.participantCount;
+    try {
+      const countSnap = await getCountFromServer(
+        query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
+      );
+      participantCount = countSnap.data().count;
+    } catch {
+      // Fallback to cached room.participantCount
+    }
     return {
       id: room.roomCode,
       code: room.roomCode,
@@ -977,9 +1216,9 @@ export async function lookupPublicRoom(roomCode: string): Promise<{
       grade: room.grade,
       teacherName: room.teacherName,
       schoolName: room.schoolName,
-      status: room.status,
+      status: getEffectiveRoomStatus(room),
       questionCount: room.questionCount,
-      participantCount: pSnap.size,
+      participantCount,
       settings: room.settings,
     };
   } catch (error) {
@@ -1014,38 +1253,101 @@ export async function joinFirebaseRoom(
 
   const path = `rooms/${code}/participants`;
   try {
-    const roomSnap = await getDoc(doc(db, 'rooms', code));
-    if (!roomSnap.exists()) {
-      throw new Error('Kode room tidak ditemukan.');
+    let room = getFreshCachedRoomDoc(code);
+    if (!room || room.status === 'finished') {
+      const roomSnap = await getDoc(doc(db, 'rooms', code));
+      if (!roomSnap.exists()) {
+        throw new Error('Kode room tidak ditemukan.');
+      }
+      room = parseRoomDoc(roomSnap.id, roomSnap.data() as Record<string, unknown>);
+      cacheRoomDoc(room);
     }
-    const room = parseRoomDoc(roomSnap.id, roomSnap.data() as Record<string, unknown>);
+
+    // 1. Fast O(1) reconnect via saved token (1 single doc read instead of reading up to 30 docs)
+    if (input.participantId && input.reconnectToken) {
+      try {
+        const directSnap = await getDoc(doc(db, 'rooms', code, 'participants', input.participantId));
+        if (directSnap.exists()) {
+          const rawFound = parseParticipantDoc(directSnap.id, directSnap.data() as Record<string, unknown>);
+          const found = mergeLocalStudentSnapshot(rawFound, readLocalStudentProgress(code, rawFound.id));
+          if (found.reconnectToken === input.reconnectToken) {
+            const avatarChanged =
+              room.status === 'waiting' && JSON.stringify(found.avatar) !== JSON.stringify(input.avatar);
+            if (room.status !== 'finished' && !isFirestoreQuotaExhausted() && (!found.connected || avatarChanged)) {
+              await updateDoc(doc(db, 'rooms', code, 'participants', found.id), {
+                connected: true,
+                ...(avatarChanged ? { avatar: input.avatar } : {}),
+                updatedAt: serverTimestamp(),
+              });
+            }
+            const nextAvatar = room.status === 'waiting' ? input.avatar : found.avatar;
+            publishRelayParticipantPatch(code, {
+              id: found.id,
+              roomCode: code,
+              name: found.name,
+              className: found.className,
+              avatar: nextAvatar,
+              lane: found.lane,
+              connected: true,
+              lastSyncMs: found.lastSyncMs || getSyncedNowMs(),
+            });
+            return {
+              participantId: found.id,
+              reconnectToken: found.reconnectToken,
+              participant: {
+                ...found,
+                avatar: nextAvatar,
+                connected: true,
+              },
+              reconnected: true,
+            };
+          }
+        }
+      } catch {
+        // Fall through cleanly to room query
+      }
+    }
 
     const pSnap = await getDocs(
-      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))
+      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35))
     );
     const existingList = pSnap.docs.map((d) =>
       parseParticipantDoc(d.id, d.data() as Record<string, unknown>)
     );
 
-    // 1. Explicit reconnect via saved token
+    // 2. Reconnect fallback via list if direct read missed
     if (input.participantId && input.reconnectToken) {
-      const found = existingList.find(
+      const foundRaw = existingList.find(
         (p) => p.id === input.participantId && p.reconnectToken === input.reconnectToken
       );
-      if (found) {
-        if (room.status !== 'finished') {
+      if (foundRaw) {
+        const found = mergeLocalStudentSnapshot(foundRaw, readLocalStudentProgress(code, foundRaw.id));
+        const avatarChanged =
+          room.status === 'waiting' && JSON.stringify(found.avatar) !== JSON.stringify(input.avatar);
+        if (room.status !== 'finished' && !isFirestoreQuotaExhausted() && (!found.connected || avatarChanged)) {
           await updateDoc(doc(db, 'rooms', code, 'participants', found.id), {
             connected: true,
-            ...(room.status === 'waiting' ? { avatar: input.avatar } : {}),
+            ...(avatarChanged ? { avatar: input.avatar } : {}),
             updatedAt: serverTimestamp(),
           });
         }
+        const nextAvatar = room.status === 'waiting' ? input.avatar : found.avatar;
+        publishRelayParticipantPatch(code, {
+          id: found.id,
+          roomCode: code,
+          name: found.name,
+          className: found.className,
+          avatar: nextAvatar,
+          lane: found.lane,
+          connected: true,
+          lastSyncMs: found.lastSyncMs || getSyncedNowMs(),
+        });
         return {
           participantId: found.id,
           reconnectToken: found.reconnectToken,
           participant: {
             ...found,
-            avatar: room.status === 'waiting' ? input.avatar : found.avatar,
+            avatar: nextAvatar,
             connected: true,
           },
           reconnected: true,
@@ -1053,26 +1355,43 @@ export async function joinFirebaseRoom(
       }
     }
 
-    // 2. Identity reconnect (same name + class in room)
-    const byIdentity = existingList.find(
+    // 3. Identity reconnect (same name + class in room)
+    const byIdentityRaw = existingList.find(
       (p) =>
         p.name.toLowerCase() === cleanName.toLowerCase() &&
         p.className.toLowerCase() === cleanClass.toLowerCase()
     );
-    if (byIdentity) {
-      if (room.status !== 'finished') {
+    if (byIdentityRaw) {
+      const byIdentity = mergeLocalStudentSnapshot(
+        byIdentityRaw,
+        readLocalStudentProgress(code, byIdentityRaw.id)
+      );
+      const avatarChanged =
+        room.status === 'waiting' && JSON.stringify(byIdentity.avatar) !== JSON.stringify(input.avatar);
+      if (room.status !== 'finished' && !isFirestoreQuotaExhausted() && (!byIdentity.connected || avatarChanged)) {
         await updateDoc(doc(db, 'rooms', code, 'participants', byIdentity.id), {
           connected: true,
-          ...(room.status === 'waiting' ? { avatar: input.avatar } : {}),
+          ...(avatarChanged ? { avatar: input.avatar } : {}),
           updatedAt: serverTimestamp(),
         });
       }
+      const nextAvatar = room.status === 'waiting' ? input.avatar : byIdentity.avatar;
+      publishRelayParticipantPatch(code, {
+        id: byIdentity.id,
+        roomCode: code,
+        name: byIdentity.name,
+        className: byIdentity.className,
+        avatar: nextAvatar,
+        lane: byIdentity.lane,
+        connected: true,
+        lastSyncMs: byIdentity.lastSyncMs || getSyncedNowMs(),
+      });
       return {
         participantId: byIdentity.id,
         reconnectToken: byIdentity.reconnectToken,
         participant: {
           ...byIdentity,
-          avatar: room.status === 'waiting' ? input.avatar : byIdentity.avatar,
+          avatar: nextAvatar,
           connected: true,
         },
         reconnected: true,
@@ -1393,12 +1712,12 @@ export function prepareParticipantAnswer(params: {
   if (isCorrect) {
     nextEffectState = 'boost';
     nextEffectExpiresAt = now + room.settings.boostDuration * 1000;
-    nextSpeed = Number((room.settings.baseSpeed * 2.25).toFixed(2));
-    nextDistance = Math.min(room.trackLength, projected.distance + 5);
+    nextSpeed = Math.min(58, Number((room.settings.baseSpeed * 2.35).toFixed(2)));
+    nextDistance = Math.min(room.trackLength, projected.distance + 10);
   } else {
     nextEffectState = 'penalty';
     nextEffectExpiresAt = now + room.settings.penaltyDuration * 1000;
-    nextSpeed = Number((room.settings.baseSpeed * 0.42).toFixed(2));
+    nextSpeed = Math.max(1.5, Number((room.settings.baseSpeed * 0.35).toFixed(2)));
   }
 
   const nextProgress = Math.max(0, Math.min(1, Number((nextDistance / room.trackLength).toFixed(6))));
@@ -1459,11 +1778,12 @@ const _positionSyncOut: LivePhysicsOut = {
   effectExpiresAt: 0,
 };
 
+const lastRelayPositionByKey = new Map<string, PositionSyncSnapshot>();
+
 /**
- * Sends a rate-limited character position checkpoint to Firebase Firestore.
- * Protected by per-participant cooldown (>= 2.5s), token-bucket cap, trailing-edge coalescing,
- * delta suppression, single-flight serialization, and adaptive backoff to minimize network
- * traffic and server load while keeping 60 FPS rendering smooth.
+ * Broadcasts character position telemetry over the zero-quota WebSocket fast-lane relay.
+ * Periodic Firestore position writes are intentionally eliminated because race physics are
+ * 100% deterministic from authoritative Firestore checkpoints (Join, Answer, Finish).
  */
 export function syncParticipantPosition(params: {
   room: LiveFirebaseRoom;
@@ -1486,7 +1806,6 @@ export function syncParticipantPosition(params: {
 
   evaluateParticipantPhysics(participant, room, now, _positionSyncOut);
   const code = normalizeRoomCode(room.roomCode);
-  const path = `rooms/${code}/participants/${participant.id}`;
   const snapshot: PositionSyncSnapshot = {
     distance: Number(Math.max(0, Math.min(room.trackLength, _positionSyncOut.distance)).toFixed(2)),
     progress: Number(Math.max(0, Math.min(1, _positionSyncOut.progress)).toFixed(6)),
@@ -1496,44 +1815,40 @@ export function syncParticipantPosition(params: {
     lastSyncMs: now,
   };
 
-  return scheduleRateLimitedPositionWrite(code, participant.id, snapshot, async (snap) => {
-    publishRelayParticipantPatch(code, {
-      id: participant.id,
-      roomCode: code,
-      distance: snap.distance,
-      progress: snap.progress,
-      speed: snap.speed,
-      effectState: snap.effectState,
-      effectExpiresAt: snap.effectExpiresAt,
-      lastSyncMs: snap.lastSyncMs,
-    });
+  const key = `${code}:${participant.id}`;
+  const prev = lastRelayPositionByKey.get(key) ?? null;
+  if (!hasMeaningfulPositionDelta(prev, snapshot)) {
+    return 'suppressed_delta';
+  }
+  lastRelayPositionByKey.set(key, snapshot);
 
-    try {
-      markPendingClockWrite(path);
-      await updateDoc(doc(db, 'rooms', code, 'participants', participant.id), {
-        distance: snap.distance,
-        progress: snap.progress,
-        speed: snap.speed,
-        effectState: snap.effectState,
-        effectExpiresAt: snap.effectExpiresAt,
-        lastSyncMs: snap.lastSyncMs,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
+  publishRelayParticipantPatch(code, {
+    id: participant.id,
+    roomCode: code,
+    distance: snapshot.distance,
+    progress: snapshot.progress,
+    speed: snapshot.speed,
+    effectState: snapshot.effectState,
+    effectExpiresAt: snapshot.effectExpiresAt,
+    lastSyncMs: snapshot.lastSyncMs,
   });
+  return 'sent';
 }
 
 export async function commitParticipantAnswer(
   roomCode: string,
   participantId: string,
-  updatePayload: Record<string, unknown>
+  updatePayload: Record<string, unknown>,
+  options?: { deferFirestore?: boolean; participantSnapshot?: LiveFirebaseParticipant }
 ): Promise<void> {
   const code = normalizeRoomCode(roomCode);
   const path = `rooms/${code}/participants/${participantId}`;
   const syncMs =
     typeof updatePayload.lastSyncMs === 'number' ? updatePayload.lastSyncMs : getSyncedNowMs();
+
+  if (options?.participantSnapshot) {
+    saveLocalStudentProgress(code, options.participantSnapshot);
+  }
 
   // Cancel any pending deferred position-only write and reset rate-limit cooldown
   markAuthoritativeParticipantWrite(code, participantId, {
@@ -1576,6 +1891,20 @@ export async function commitParticipantAnswer(
     lastSyncMs: syncMs,
   });
 
+  // Ultra-frugal checkpointing: when WS fast-lane is connected, flush intermediate answers to
+  // Firestore in batches (every 5th question, final question, and finish) instead of every single click.
+  if (options?.deferFirestore && isRelayConnected()) {
+    return;
+  }
+
+  if (isFirestoreQuotaExhausted()) {
+    handleFirestoreError(
+      new Error('resource-exhausted: Quota exceeded (circuit breaker active)'),
+      OperationType.UPDATE,
+      path
+    );
+  }
+
   try {
     markPendingClockWrite(path);
     await withFirestoreRetry(() =>
@@ -1605,7 +1934,9 @@ export async function submitParticipantAnswer(params: {
   nextParticipant: LiveFirebaseParticipant;
 }> {
   const prepared = prepareParticipantAnswer(params);
-  await commitParticipantAnswer(params.room.roomCode, params.participant.id, prepared.updatePayload);
+  await commitParticipantAnswer(params.room.roomCode, params.participant.id, prepared.updatePayload, {
+    participantSnapshot: prepared.nextParticipant,
+  });
   return prepared;
 }
 
@@ -1620,6 +1951,22 @@ export async function syncParticipantFinished(params: {
   const startAnchor = participant.startedAt || room.startedAtMs || now;
   const durationMs = Math.max(100, Math.round(now - startAnchor));
   const finishRank = Math.max(1, Math.min(30, alreadyFinishedCount + 1));
+
+  // Merge any locally saved answers so final Firestore flush is 100% complete
+  const localSnap = readLocalStudentProgress(code, participant.id);
+  const merged = mergeLocalStudentSnapshot(participant, localSnap);
+  saveLocalStudentProgress(code, {
+    ...merged,
+    distance: room.trackLength,
+    progress: 1,
+    speed: 0,
+    effectState: 'finished',
+    effectExpiresAt: 0,
+    finishedAt: now,
+    durationMs,
+    finishRank,
+    lastSyncMs: now,
+  });
 
   // Permanently halt deferred position-only writes for this finished runner
   markAuthoritativeParticipantWrite(
@@ -1645,6 +1992,12 @@ export async function syncParticipantFinished(params: {
     speed: 0,
     effectState: 'finished',
     effectExpiresAt: 0,
+    currentQuestionIndex: merged.currentQuestionIndex,
+    answeredCount: merged.answeredCount,
+    correctCount: merged.correctCount,
+    wrongCount: merged.wrongCount,
+    unansweredCount: merged.unansweredCount,
+    score: merged.score,
     finishedAt: now,
     durationMs,
     finishRank,
@@ -1652,6 +2005,14 @@ export async function syncParticipantFinished(params: {
   });
 
   const path = `rooms/${code}/participants/${participant.id}`;
+  if (isFirestoreQuotaExhausted()) {
+    handleFirestoreError(
+      new Error('resource-exhausted: Quota exceeded (circuit breaker active)'),
+      OperationType.UPDATE,
+      path
+    );
+  }
+
   try {
     await withFirestoreRetry(() =>
       updateDoc(doc(db, 'rooms', code, 'participants', participant.id), {
@@ -1660,6 +2021,13 @@ export async function syncParticipantFinished(params: {
         speed: 0,
         effectState: 'finished',
         effectExpiresAt: 0,
+        currentQuestionIndex: merged.currentQuestionIndex,
+        answeredCount: merged.answeredCount,
+        correctCount: merged.correctCount,
+        wrongCount: merged.wrongCount,
+        unansweredCount: merged.unansweredCount,
+        score: Math.min(100, Number((merged.score || 0).toFixed(2))),
+        answers: merged.answers.slice(0, 50),
         finishedAt: now,
         durationMs,
         finishRank,
@@ -1885,19 +2253,117 @@ export function subscribeLiveRoom(
     onRoom: (room: LiveFirebaseRoom | null) => void;
     onParticipants: (participants: LiveFirebaseParticipant[]) => void;
     onError?: (err: Error) => void;
+    mode?: 'teacher' | 'student';
+    localParticipantId?: string;
   }
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const roomPath = `rooms/${code}`;
   const partPath = `rooms/${code}/participants`;
+  const mode = callbacks.mode ?? 'teacher';
+  const localPid = callbacks.localParticipantId;
 
+  let disposed = false;
   let currentRoom: LiveFirebaseRoom | null = null;
   let pendingRelayRoomPatch: LiveRelayRoomPatch | null = null;
+  let fetchedFinishedReconcile = false;
   const participantsById = new Map<string, LiveFirebaseParticipant>();
 
   const emitParticipants = () => {
     const sorted = Array.from(participantsById.values()).sort((a, b) => a.lane - b.lane);
     callbacks.onParticipants(sorted);
+  };
+
+  const emitRoom = (nextRoom: LiveFirebaseRoom | null) => {
+    currentRoom = nextRoom;
+    if (nextRoom) {
+      cacheRoomDoc(nextRoom);
+    }
+    callbacks.onRoom(nextRoom);
+  };
+
+  const applyParticipantSnapshotList = (
+    docs: Array<{ id: string; data: () => Record<string, unknown> }>,
+    fromServer: boolean,
+    pruneMissing: boolean
+  ) => {
+    const seenIds = new Set<string>();
+    for (const d of docs) {
+      const rawData = d.data();
+      if (fromServer) {
+        const ts = rawData.updatedAt as Timestamp | undefined;
+        if (ts && typeof ts.toMillis === 'function') {
+          tryCalibrateFromServerWrite(`${partPath}/${d.id}`, ts.toMillis());
+        }
+      }
+      let parsed = parseParticipantDoc(d.id, rawData);
+      if (localPid && parsed.id === localPid) {
+        parsed = mergeLocalStudentSnapshot(parsed, readLocalStudentProgress(code, localPid));
+      }
+      const merged = mergeParticipantFromFirestore(participantsById.get(parsed.id), parsed);
+      participantsById.set(merged.id, merged);
+      seenIds.add(merged.id);
+    }
+
+    if (pruneMissing) {
+      const now = getSyncedNowMs();
+      for (const [id, existing] of participantsById) {
+        if (!seenIds.has(id) && now - existing.lastSyncMs > 5000) {
+          participantsById.delete(id);
+        }
+      }
+    }
+    emitParticipants();
+  };
+
+  const fetchParticipantsOnce = async () => {
+    if (disposed || isFirestoreQuotaExhausted()) return;
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35))
+      );
+      if (!disposed) {
+        applyParticipantSnapshotList(
+          snap.docs.map((d) => ({ id: d.id, data: () => d.data() as Record<string, unknown> })),
+          true,
+          true
+        );
+      }
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.LIST, partPath);
+      } catch (wrapped) {
+        callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  };
+
+  const fetchRoomOnce = async () => {
+    if (disposed || isFirestoreQuotaExhausted()) return;
+    try {
+      const snap = await getDoc(doc(db, 'rooms', code));
+      if (disposed) return;
+      if (!snap.exists()) {
+        emitRoom(null);
+        return;
+      }
+      let nextRoom = mergeRoomMonotonic(
+        currentRoom,
+        parseRoomDoc(snap.id, snap.data() as Record<string, unknown>)
+      );
+      if (pendingRelayRoomPatch) {
+        const patched = applyRelayRoomPatch(nextRoom, pendingRelayRoomPatch);
+        if (patched) nextRoom = patched;
+        pendingRelayRoomPatch = null;
+      }
+      emitRoom(nextRoom);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.GET, roomPath);
+      } catch (wrapped) {
+        callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
   };
 
   // 1. Ultra-low-latency WebSocket fast-lane (<20ms fan-out)
@@ -1909,8 +2375,16 @@ export function subscribeLiveRoom(
       }
       const next = applyRelayRoomPatch(currentRoom, patch);
       if (next) {
-        currentRoom = next;
-        callbacks.onRoom(currentRoom);
+        emitRoom(next);
+        if (
+          mode === 'student' &&
+          next.status === 'finished' &&
+          !fetchedFinishedReconcile &&
+          !isRelayConnected()
+        ) {
+          fetchedFinishedReconcile = true;
+          void fetchParticipantsOnce();
+        }
       }
     },
     onParticipantPatch: (patch) => {
@@ -1922,87 +2396,199 @@ export function subscribeLiveRoom(
     },
   });
 
-  // 2. Authoritative Firestore room snapshot
-  const unsubRoom = onSnapshot(
-    doc(db, 'rooms', code),
-    (snap) => {
-      if (!snap.exists()) {
-        currentRoom = null;
-        callbacks.onRoom(null);
-        return;
-      }
-      const rawData = snap.data() as Record<string, unknown>;
-      if (!snap.metadata.hasPendingWrites) {
-        const ts = rawData.updatedAt as Timestamp | undefined;
-        if (ts && typeof ts.toMillis === 'function') {
-          tryCalibrateFromServerWrite(roomPath, ts.toMillis());
-        }
-      }
-      let nextRoom = mergeRoomMonotonic(currentRoom, parseRoomDoc(snap.id, rawData));
-      if (pendingRelayRoomPatch) {
-        const patched = applyRelayRoomPatch(nextRoom, pendingRelayRoomPatch);
-        if (patched) nextRoom = patched;
-        pendingRelayRoomPatch = null;
-      }
-      currentRoom = nextRoom;
-      callbacks.onRoom(currentRoom);
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.GET, roomPath);
-      } catch (wrapped) {
-        callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    }
-  );
+  // 2. Firestore room & participants listeners:
+  //    - Teacher mode keeps authoritative Firestore room + participants onSnapshot (2 listeners total).
+  //    - Student mode reuses cached room (or 1-time getDoc) + 1 initial getDocs + WebSocket relay (0 ongoing Firestore listeners!),
+  //      and ONLY attaches fallback Firestore onSnapshot listeners if WebSocket is unavailable.
+  let unsubRoom: Unsubscribe | null = null;
+  let unsubParts: Unsubscribe | null = null;
+  let unsubRelayConn: Unsubscribe | null = null;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // 3. Authoritative Firestore participants snapshot
-  const unsubParts = onSnapshot(
-    query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code)),
-    (snap) => {
-      const fromServer = !snap.metadata.hasPendingWrites;
-      const seenIds = new Set<string>();
-      for (const d of snap.docs) {
-        const rawData = d.data() as Record<string, unknown>;
-        if (fromServer) {
+  const attachFirestoreRoomListener = () => {
+    if (disposed || unsubRoom || isFirestoreQuotaExhausted()) return;
+    unsubRoom = onSnapshot(
+      doc(db, 'rooms', code),
+      (snap) => {
+        if (!snap.exists()) {
+          emitRoom(null);
+          return;
+        }
+        const rawData = snap.data() as Record<string, unknown>;
+        if (!snap.metadata.hasPendingWrites) {
           const ts = rawData.updatedAt as Timestamp | undefined;
           if (ts && typeof ts.toMillis === 'function') {
-            tryCalibrateFromServerWrite(`${partPath}/${d.id}`, ts.toMillis());
+            tryCalibrateFromServerWrite(roomPath, ts.toMillis());
           }
         }
-        const parsed = parseParticipantDoc(d.id, rawData);
-        const merged = mergeParticipantFromFirestore(participantsById.get(parsed.id), parsed);
-        participantsById.set(merged.id, merged);
-        seenIds.add(merged.id);
-      }
+        let nextRoom = mergeRoomMonotonic(currentRoom, parseRoomDoc(snap.id, rawData));
+        if (pendingRelayRoomPatch) {
+          const patched = applyRelayRoomPatch(nextRoom, pendingRelayRoomPatch);
+          if (patched) nextRoom = patched;
+          pendingRelayRoomPatch = null;
+        }
+        emitRoom(nextRoom);
 
-      // Remove deleted participants only if they weren't just freshly created via fast-lane (<5s ago)
-      const now = getSyncedNowMs();
-      for (const [id, existing] of participantsById) {
-        if (!seenIds.has(id) && now - existing.lastSyncMs > 5000) {
-          participantsById.delete(id);
+        if (
+          mode === 'student' &&
+          nextRoom.status === 'finished' &&
+          !fetchedFinishedReconcile &&
+          !isRelayConnected()
+        ) {
+          fetchedFinishedReconcile = true;
+          void fetchParticipantsOnce();
+        }
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.GET, roomPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
         }
       }
+    );
+  };
 
-      emitParticipants();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, partPath);
-      } catch (wrapped) {
-        callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
+  const detachFirestoreRoomListener = () => {
+    if (unsubRoom) {
+      unsubRoom();
+      unsubRoom = null;
     }
-  );
+  };
+
+  const attachFirestoreParticipantsListener = () => {
+    if (disposed || unsubParts || isFirestoreQuotaExhausted()) return;
+    unsubParts = onSnapshot(
+      query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35)),
+      (snap) => {
+        const fromServer = !snap.metadata.hasPendingWrites;
+        applyParticipantSnapshotList(
+          snap.docs.map((d) => ({ id: d.id, data: () => d.data() as Record<string, unknown> })),
+          fromServer,
+          true
+        );
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, partPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    );
+  };
+
+  const detachFirestoreParticipantsListener = () => {
+    if (unsubParts) {
+      unsubParts();
+      unsubParts = null;
+    }
+  };
+
+  if (mode === 'teacher') {
+    attachFirestoreRoomListener();
+    attachFirestoreParticipantsListener();
+  } else {
+    const cachedRoom = getFreshCachedRoomDoc(code, 120_000);
+    if (cachedRoom) {
+      let seededRoom = cachedRoom;
+      if (pendingRelayRoomPatch) {
+        const patched = applyRelayRoomPatch(seededRoom, pendingRelayRoomPatch);
+        if (patched) seededRoom = patched;
+        pendingRelayRoomPatch = null;
+      }
+      emitRoom(seededRoom);
+    } else {
+      void fetchRoomOnce();
+    }
+    void fetchParticipantsOnce();
+
+    unsubRelayConn = subscribeRelayConnection((connected) => {
+      if (disposed) return;
+      if (connected) {
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        detachFirestoreRoomListener();
+        detachFirestoreParticipantsListener();
+      } else if (fallbackTimer === null && (!unsubParts || !unsubRoom)) {
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          if (!disposed && !isRelayConnected()) {
+            attachFirestoreRoomListener();
+            attachFirestoreParticipantsListener();
+          }
+        }, 3500);
+      }
+    });
+  }
 
   return () => {
+    disposed = true;
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    unsubRelayConn?.();
     unsubRelay();
-    unsubRoom();
-    unsubParts();
+    detachFirestoreRoomListener();
+    detachFirestoreParticipantsListener();
   };
 }
 
 // ==================== 5. RESULTS, REVIEW & BROWSER EXCEL EXPORT ====================
+
+/**
+ * Ultra-frugal personal answer review loader (0-1 Firestore reads instead of 36+ reads).
+ * Reuses cached room doc and local sessionStorage answer history whenever available.
+ */
+export async function getStudentQuestionReview(
+  roomCode: string,
+  participantId: string
+): Promise<AnswerReviewItem[]> {
+  const code = normalizeRoomCode(roomCode);
+  let room = getFreshCachedRoomDoc(code, 6 * 60 * 60 * 1000);
+  if (!room) {
+    const snap = await getDoc(doc(db, 'rooms', code));
+    if (!snap.exists()) {
+      throw new Error('Room tidak ditemukan.');
+    }
+    room = parseRoomDoc(snap.id, snap.data() as Record<string, unknown>);
+    cacheRoomDoc(room);
+  }
+
+  let answers = readLocalStudentProgress(code, participantId)?.answers ?? null;
+  if (!answers || answers.length === 0) {
+    try {
+      const pSnap = await getDoc(doc(db, 'rooms', code, 'participants', participantId));
+      if (pSnap.exists()) {
+        answers = parseParticipantDoc(pSnap.id, pSnap.data() as Record<string, unknown>).answers;
+      }
+    } catch {
+      answers = [];
+    }
+  }
+
+  const ansByIdx = new Map((answers || []).map((a) => [a.questionIndex, a]));
+  return room.questions.map((q, idx) => {
+    const a = ansByIdx.get(idx);
+    return {
+      questionIndex: idx,
+      questionId: q.id,
+      prompt: q.prompt,
+      questionType: q.questionType,
+      options: q.options,
+      submittedAnswer: a?.submittedAnswer ?? null,
+      correctAnswer: q.correctAnswer,
+      isCorrect: Boolean(a?.isCorrect),
+      isTimeout: a ? Boolean(a.isTimeout) : true,
+      pointsEarned: a?.pointsEarned ?? 0,
+      explanation: q.explanation,
+      responseTimeMs: a?.responseTimeMs ?? 0,
+    };
+  });
+}
 
 export async function getFirebaseRoomResults(
   roomCode: string,
@@ -2013,7 +2599,7 @@ export async function getFirebaseRoomResults(
   try {
     const [roomSnap, pSnap] = await Promise.all([
       getDoc(doc(db, 'rooms', code)),
-      getDocs(query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code))),
+      getDocs(query(collection(db, 'rooms', code, 'participants'), where('roomCode', '==', code), limit(35))),
     ]);
 
     if (!roomSnap.exists()) {

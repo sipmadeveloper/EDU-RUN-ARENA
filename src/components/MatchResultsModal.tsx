@@ -9,7 +9,7 @@ import {
   calcTotalLaps,
   formatScoreValue,
 } from '../utils/matchScaling';
-import { getFirebaseRoomResults } from '../services/firebaseRaceService';
+import { getStudentQuestionReview } from '../services/firebaseRaceService';
 import { formatFriendlyFirestoreError } from '../firebase';
 
 interface MatchResultsModalProps {
@@ -71,8 +71,8 @@ export function MatchResultsModal({
     setReviewLoading(true);
     setReviewError('');
     try {
-      const data = await getFirebaseRoomResults(roomCode, localPlayerId);
-      setReviewItems(data.review);
+      const review = await getStudentQuestionReview(roomCode, localPlayerId);
+      setReviewItems(review);
     } catch (err) {
       setReviewError(formatFriendlyFirestoreError(err));
     } finally {

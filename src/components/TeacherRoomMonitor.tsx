@@ -44,7 +44,11 @@ import {
   calcTotalLaps,
   formatScoreValue,
 } from '../utils/matchScaling';
-import { formatFriendlyFirestoreError } from '../firebase';
+import {
+  formatFriendlyFirestoreError,
+  isFirestoreQuotaError,
+  subscribeFirestoreQuotaState,
+} from '../firebase';
 import {
   activatePlayingFirebaseRoom,
   broadcastRoomMusicTrack,
@@ -101,8 +105,17 @@ export function TeacherRoomMonitor({
   const lastCountdownTickRef = useRef<number | null>(null);
   const activatingPlayingRef = useRef(false);
   const autoFinishingRef = useRef(false);
+  const autoFinishRetryAtRef = useRef(0);
+  const autoFinishAttemptsRef = useRef(0);
   const roomFinishedAudioRef = useRef(false);
   const isMountedRef = useRef(true);
+  const [quotaPaused, setQuotaPaused] = useState(false);
+
+  useEffect(() => {
+    return subscribeFirestoreQuotaState((exhausted) => {
+      if (isMountedRef.current) setQuotaPaused(exhausted);
+    });
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -170,6 +183,10 @@ export function TeacherRoomMonitor({
       },
       onError: (err) => {
         if (!isMountedRef.current) return;
+        if (isFirestoreQuotaError(err)) {
+          setQuotaPaused(true);
+          return;
+        }
         setError(formatFriendlyFirestoreError(err));
       },
     });
@@ -224,9 +241,7 @@ export function TeacherRoomMonitor({
         }
         if (now >= r.startedAtMs && !activatingPlayingRef.current) {
           activatingPlayingRef.current = true;
-          activatePlayingFirebaseRoom(r.code, rawList.length, r.startedAtMs).catch(() => {
-            activatingPlayingRef.current = false;
-          });
+          void activatePlayingFirebaseRoom(r.code, rawList.length, r.startedAtMs);
         }
       }
 
@@ -245,13 +260,23 @@ export function TeacherRoomMonitor({
 
       // 3. Auto-finish match once every participant in the room has crossed the finish line
       if (
-        r.status === 'playing' &&
+        isPlayingNow &&
         rawList.length > 0 &&
         !autoFinishingRef.current &&
+        autoFinishAttemptsRef.current < 3 &&
+        Date.now() >= autoFinishRetryAtRef.current &&
         rawList.every((p) => p.finishedAt && p.finishedAt > 0)
       ) {
         autoFinishingRef.current = true;
-        finishFirebaseRoom(r.code).catch(() => {
+        autoFinishAttemptsRef.current += 1;
+        finishFirebaseRoom(r.code, {
+          room: r,
+          participants: rawList,
+        }).catch((err) => {
+          if (isFirestoreQuotaError(err) || autoFinishAttemptsRef.current >= 3) {
+            return;
+          }
+          autoFinishRetryAtRef.current = Date.now() + 5000;
           autoFinishingRef.current = false;
         });
       }
@@ -278,7 +303,10 @@ export function TeacherRoomMonitor({
     setActionBusy(true);
     setError('');
     try {
-      await finishFirebaseRoom(roomId);
+      await finishFirebaseRoom(roomId, {
+        room: rawRoomRef.current,
+        participants: rawParticipantsRef.current,
+      });
     } catch (err) {
       setError(formatFriendlyFirestoreError(err));
     } finally {
@@ -643,6 +671,15 @@ export function TeacherRoomMonitor({
           )}
         </div>
       </div>
+
+      {quotaPaused && (
+        <div className="mx-6 mt-3 p-3 rounded-xl bg-amber-950/70 border border-amber-400/40 text-xs sm:text-sm text-amber-200 flex items-center gap-2">
+          <Zap className="w-4 h-4 text-[#FACC15] shrink-0" />
+          <span>
+            Kuota baca/tulis gratis harian Firebase Spark sedang penuh (otomatis direset besok). Mode Live Relay WebSocket aktif menjaga pertandingan tetap berjalan tanpa mengeluarkan peserta atau guru.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="mx-6 mt-3 p-3 rounded-xl bg-red-950/70 border border-red-400/40 text-sm text-red-200">

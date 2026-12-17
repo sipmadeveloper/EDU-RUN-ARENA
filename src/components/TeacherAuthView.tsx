@@ -1,8 +1,13 @@
 import { useState } from 'react';
 import { ArrowLeft, CheckCircle2, Loader2, ShieldCheck } from 'lucide-react';
 import { AppLogo } from './AppLogo';
-import { formatFriendlyFirestoreError, signInWithGoogleAccount } from '../firebase';
 import {
+  formatFriendlyFirestoreError,
+  isFirestoreQuotaExhausted,
+  signInWithGoogleAccount,
+} from '../firebase';
+import {
+  buildFallbackTeacherProfileFromAuth,
   cloudProfileToTeacherProfile,
   ensureTeacherCloudProfile,
   loadQuestionBankFromCloud,
@@ -35,54 +40,61 @@ export function TeacherAuthView({ onBack, onAuthenticated }: TeacherAuthViewProp
         return;
       }
 
-      const cloudProfile = await ensureTeacherCloudProfile(user, null);
-
-      // Check Firestore Bank Soal; if empty, check Google Drive backup; if still empty, auto-seed 50 starter questions
-      let existingCount = 0;
-      try {
-        const cloudBank = await loadQuestionBankFromCloud(user.uid);
-        existingCount = cloudBank.questions.length;
-      } catch {
-        // Non-blocking check
-      }
-
-      if (existingCount === 0 && accessToken) {
+      let teacherProfile = buildFallbackTeacherProfileFromAuth(user, null);
+      if (!isFirestoreQuotaExhausted()) {
         try {
-          const driveCheck = await listEduRunDriveFilesReadOnly(accessToken);
-          const driveBankFile = driveCheck.files.find((f) => f.name === BANK_SOAL_FILENAME);
-          if (driveBankFile) {
-            const driveQuestions = await downloadQuestionBankFromDrive(accessToken, driveBankFile.id);
-            if (driveQuestions.length > 0) {
-              const items: QuestionItem[] = driveQuestions.map((q) => ({
-                id: q.id,
-                subject: q.subject,
-                grade: q.grade,
-                questionType: q.questionType,
-                prompt: q.prompt,
-                options: q.options,
-                correctAnswer: q.correctAnswer,
-                explanation: q.explanation,
-                createdAt: new Date().toISOString(),
-              }));
-              await syncQuestionBankToCloud(user.uid, items);
-              existingCount = items.length;
+          const cloudProfile = await ensureTeacherCloudProfile(user, teacherProfile);
+          teacherProfile = cloudProfileToTeacherProfile(user.uid, cloudProfile);
+
+          // Check Firestore Bank Soal; if empty, check Google Drive backup; if still empty, auto-seed 50 starter questions
+          let existingCount = 0;
+          try {
+            const cloudBank = await loadQuestionBankFromCloud(user.uid);
+            existingCount = cloudBank.questions.length;
+          } catch {
+            // Non-blocking check
+          }
+
+          if (existingCount === 0 && accessToken) {
+            try {
+              const driveCheck = await listEduRunDriveFilesReadOnly(accessToken);
+              const driveBankFile = driveCheck.files.find((f) => f.name === BANK_SOAL_FILENAME);
+              if (driveBankFile) {
+                const driveQuestions = await downloadQuestionBankFromDrive(accessToken, driveBankFile.id);
+                if (driveQuestions.length > 0) {
+                  const items: QuestionItem[] = driveQuestions.map((q) => ({
+                    id: q.id,
+                    subject: q.subject,
+                    grade: q.grade,
+                    questionType: q.questionType,
+                    prompt: q.prompt,
+                    options: q.options,
+                    correctAnswer: q.correctAnswer,
+                    explanation: q.explanation,
+                    createdAt: new Date().toISOString(),
+                  }));
+                  await syncQuestionBankToCloud(user.uid, items);
+                  existingCount = items.length;
+                }
+              }
+            } catch {
+              // Non-blocking: Drive token remains cached in memory and can be retried in Drive panel
+            }
+          }
+
+          if (existingCount === 0) {
+            try {
+              const { merged } = buildStarterQuestionItems([]);
+              await syncQuestionBankToCloud(user.uid, merged);
+            } catch {
+              // Non-blocking; teacher can also seed starter questions manually in Bank Soal tab
             }
           }
         } catch {
-          // Non-blocking: Drive token remains cached in memory and can be retried in Drive panel
+          // Proceed cleanly with Google Auth + cached fallback profile if Firestore quota is temporarily full
         }
       }
 
-      if (existingCount === 0) {
-        try {
-          const { merged } = buildStarterQuestionItems([]);
-          await syncQuestionBankToCloud(user.uid, merged);
-        } catch {
-          // Non-blocking; teacher can also seed starter questions manually in Bank Soal tab
-        }
-      }
-
-      const teacherProfile = cloudProfileToTeacherProfile(user.uid, cloudProfile);
       onAuthenticated(user.uid, teacherProfile);
     } catch (err) {
       setError(formatFriendlyFirestoreError(err));

@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   query,
   serverTimestamp,
   setDoc,
@@ -130,18 +131,135 @@ function sanitizeVenue(v: unknown): RaceVenueId {
 
 // ==================== 1. TEACHER CLOUD PROFILE ====================
 
+const PROFILE_CLOUD_CACHE_TTL_MS = 15 * 60 * 1000;
+const QUESTION_BANK_CACHE_TTL_MS = 15 * 60 * 1000;
+
+export interface CachedQuestionBankPayload {
+  questions: CompactCloudQuestion[];
+  packs: QuestionPackSummaryDoc[];
+  packCount: number;
+  totalBytes: number;
+}
+
+const questionBankMemoryCache = new Map<
+  string,
+  { cachedAtMs: number; data: CachedQuestionBankPayload }
+>();
+
+function invalidateTeacherProfileCloudCache(uid: string): void {
+  const cleanUid = sanitizeDocId(uid);
+  try {
+    localStorage.removeItem(`edurun_teacher_cloud_doc_v1_${cleanUid}`);
+  } catch {
+    // ignore
+  }
+}
+
+function writeTeacherProfileCloudCache(uid: string, docData: TeacherCloudProfileDoc): void {
+  const cleanUid = sanitizeDocId(uid);
+  try {
+    localStorage.setItem(
+      `edurun_teacher_cloud_doc_v1_${cleanUid}`,
+      JSON.stringify({ savedAtMs: Date.now(), doc: docData })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readTeacherProfileCloudCache(uid: string): TeacherCloudProfileDoc | null {
+  const cleanUid = sanitizeDocId(uid);
+  try {
+    const raw = localStorage.getItem(`edurun_teacher_cloud_doc_v1_${cleanUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAtMs?: number; doc?: TeacherCloudProfileDoc };
+    if (
+      !parsed ||
+      typeof parsed.savedAtMs !== 'number' ||
+      Date.now() - parsed.savedAtMs > PROFILE_CLOUD_CACHE_TTL_MS ||
+      !parsed.doc ||
+      typeof parsed.doc.ownerId !== 'string'
+    ) {
+      return null;
+    }
+    return parsed.doc;
+  } catch {
+    return null;
+  }
+}
+
+function invalidateQuestionBankCache(uid: string): void {
+  const cleanUid = sanitizeDocId(uid);
+  questionBankMemoryCache.delete(cleanUid);
+  try {
+    localStorage.removeItem(`edurun_question_bank_cache_v1_${cleanUid}`);
+  } catch {
+    // ignore
+  }
+}
+
+function writeQuestionBankCache(uid: string, data: CachedQuestionBankPayload): void {
+  const cleanUid = sanitizeDocId(uid);
+  const now = Date.now();
+  questionBankMemoryCache.set(cleanUid, { cachedAtMs: now, data });
+  try {
+    localStorage.setItem(
+      `edurun_question_bank_cache_v1_${cleanUid}`,
+      JSON.stringify({ savedAtMs: now, data })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readQuestionBankCache(uid: string): CachedQuestionBankPayload | null {
+  const cleanUid = sanitizeDocId(uid);
+  const mem = questionBankMemoryCache.get(cleanUid);
+  if (mem && Date.now() - mem.cachedAtMs <= QUESTION_BANK_CACHE_TTL_MS) {
+    return mem.data;
+  }
+  try {
+    const raw = localStorage.getItem(`edurun_question_bank_cache_v1_${cleanUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAtMs?: number; data?: CachedQuestionBankPayload };
+    if (
+      !parsed ||
+      typeof parsed.savedAtMs !== 'number' ||
+      Date.now() - parsed.savedAtMs > QUESTION_BANK_CACHE_TTL_MS ||
+      !parsed.data ||
+      !Array.isArray(parsed.data.questions)
+    ) {
+      return null;
+    }
+    questionBankMemoryCache.set(cleanUid, { cachedAtMs: parsed.savedAtMs, data: parsed.data });
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureTeacherCloudProfile(
   user: User,
-  localTeacher?: TeacherProfile | null
+  localTeacher?: TeacherProfile | null,
+  forceRefresh = false
 ): Promise<TeacherCloudProfileDoc> {
   const uid = sanitizeDocId(user.uid);
+  if (!forceRefresh) {
+    const cachedDoc = readTeacherProfileCloudCache(uid);
+    if (cachedDoc) {
+      return cachedDoc;
+    }
+  }
+
   const path = `teachers/${uid}`;
   const ref = doc(db, 'teachers', uid);
 
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      return snap.data() as TeacherCloudProfileDoc;
+      const existingDoc = snap.data() as TeacherCloudProfileDoc;
+      writeTeacherProfileCloudCache(uid, existingDoc);
+      return existingDoc;
     }
 
     const email = clampStr(user.email, 160, 'guru@edurun.id');
@@ -161,11 +279,13 @@ export async function ensureTeacherCloudProfile(
     };
 
     await setDoc(ref, payload);
-    return {
+    const createdDoc: TeacherCloudProfileDoc = {
       ...payload,
       createdAt: undefined,
       updatedAt: undefined,
     };
+    writeTeacherProfileCloudCache(uid, createdDoc);
+    return createdDoc;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -193,6 +313,7 @@ export async function updateTeacherCloudRetention(
       defaultTimePerQuestion: clampInt(params.defaultSettings?.timePerQuestion, 5, 120, 20),
       updatedAt: serverTimestamp(),
     });
+    invalidateTeacherProfileCloudCache(cleanUid);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -213,6 +334,7 @@ export async function updateTeacherCloudIdentity(
       schoolName: clampStr(schoolName, 120, 'Sekolah Nusantara'),
       updatedAt: serverTimestamp(),
     });
+    invalidateTeacherProfileCloudCache(cleanUid);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -226,7 +348,7 @@ interface LocalExtraRoomSettings {
 }
 
 const DEFAULT_LOCAL_EXTRA: LocalExtraRoomSettings = {
-  baseSpeed: 3,
+  baseSpeed: 6,
   boostDuration: 15,
   penaltyDuration: 30,
   allowShortAnswer: false,
@@ -234,12 +356,12 @@ const DEFAULT_LOCAL_EXTRA: LocalExtraRoomSettings = {
 
 function readLocalExtraSettings(uid: string): LocalExtraRoomSettings {
   try {
-    const raw = localStorage.getItem(`edurun_teacher_extra_settings_${sanitizeDocId(uid)}`);
+    const raw = localStorage.getItem(`edurun_teacher_extra_settings_v2_${sanitizeDocId(uid)}`);
     if (!raw) return DEFAULT_LOCAL_EXTRA;
     const parsed = JSON.parse(raw) as Partial<LocalExtraRoomSettings>;
     return {
       baseSpeed: Number.isFinite(Number(parsed.baseSpeed))
-        ? Math.max(1.5, Math.min(15, Number(parsed.baseSpeed)))
+        ? Math.max(1.5, Math.min(24, Number(parsed.baseSpeed)))
         : DEFAULT_LOCAL_EXTRA.baseSpeed,
       boostDuration: clampInt(parsed.boostDuration, 3, 60, DEFAULT_LOCAL_EXTRA.boostDuration),
       penaltyDuration: clampInt(parsed.penaltyDuration, 5, 60, DEFAULT_LOCAL_EXTRA.penaltyDuration),
@@ -254,16 +376,80 @@ function saveLocalExtraSettings(uid: string, settings: RoomSettings): void {
   try {
     const payload: LocalExtraRoomSettings = {
       baseSpeed: Number.isFinite(Number(settings.baseSpeed))
-        ? Math.max(1.5, Math.min(15, Number(settings.baseSpeed)))
+        ? Math.max(1.5, Math.min(24, Number(settings.baseSpeed)))
         : DEFAULT_LOCAL_EXTRA.baseSpeed,
       boostDuration: clampInt(settings.boostDuration, 3, 60, DEFAULT_LOCAL_EXTRA.boostDuration),
       penaltyDuration: clampInt(settings.penaltyDuration, 5, 60, DEFAULT_LOCAL_EXTRA.penaltyDuration),
       allowShortAnswer: Boolean(settings.allowShortAnswer),
     };
-    localStorage.setItem(`edurun_teacher_extra_settings_${sanitizeDocId(uid)}`, JSON.stringify(payload));
+    localStorage.setItem(`edurun_teacher_extra_settings_v2_${sanitizeDocId(uid)}`, JSON.stringify(payload));
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function cacheTeacherProfileLocally(profile: TeacherProfile): void {
+  try {
+    const cleanUid = sanitizeDocId(profile.id);
+    localStorage.setItem(`edurun_teacher_profile_${cleanUid}`, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedTeacherProfileLocally(uid: string): TeacherProfile | null {
+  try {
+    const cleanUid = sanitizeDocId(uid);
+    const raw = localStorage.getItem(`edurun_teacher_profile_${cleanUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<TeacherProfile>;
+    if (!parsed || typeof parsed.name !== 'string') return null;
+    const extra = readLocalExtraSettings(cleanUid);
+    return {
+      id: cleanUid,
+      name: clampStr(parsed.name, 100, 'Guru EduRun'),
+      email: clampStr(parsed.email, 160, 'guru@edurun.id'),
+      schoolName: clampStr(parsed.schoolName, 120, 'Sekolah Nusantara'),
+      defaultSettings: {
+        questionCount: clampInt(parsed.defaultSettings?.questionCount, 1, 50, 10),
+        maxPlayers: clampInt(parsed.defaultSettings?.maxPlayers, 2, 30, 30),
+        timePerQuestion: clampInt(parsed.defaultSettings?.timePerQuestion, 5, 120, 20),
+        baseSpeed: extra.baseSpeed,
+        boostDuration: extra.boostDuration,
+        penaltyDuration: extra.penaltyDuration,
+        allowShortAnswer: extra.allowShortAnswer,
+        venue: sanitizeVenue(parsed.defaultSettings?.venue),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildFallbackTeacherProfileFromAuth(
+  user: User,
+  localTeacher?: TeacherProfile | null
+): TeacherProfile {
+  const cached = getCachedTeacherProfileLocally(user.uid);
+  if (cached) return cached;
+  const cleanUid = sanitizeDocId(user.uid);
+  const extra = readLocalExtraSettings(cleanUid);
+  return {
+    id: cleanUid,
+    name: clampStr(localTeacher?.name || user.displayName, 100, 'Guru EduRun'),
+    email: clampStr(user.email, 160, 'guru@edurun.id'),
+    schoolName: clampStr(localTeacher?.schoolName, 120, 'Sekolah Nusantara'),
+    defaultSettings: {
+      questionCount: clampInt(localTeacher?.defaultSettings?.questionCount, 1, 50, 10),
+      maxPlayers: clampInt(localTeacher?.defaultSettings?.maxPlayers, 2, 30, 30),
+      timePerQuestion: clampInt(localTeacher?.defaultSettings?.timePerQuestion, 5, 120, 20),
+      baseSpeed: extra.baseSpeed,
+      boostDuration: extra.boostDuration,
+      penaltyDuration: extra.penaltyDuration,
+      allowShortAnswer: extra.allowShortAnswer,
+      venue: sanitizeVenue(localTeacher?.defaultSettings?.venue),
+    },
+  };
 }
 
 export function cloudProfileToTeacherProfile(
@@ -272,7 +458,7 @@ export function cloudProfileToTeacherProfile(
 ): TeacherProfile {
   const cleanUid = sanitizeDocId(uid);
   const extra = readLocalExtraSettings(cleanUid);
-  return {
+  const profile: TeacherProfile = {
     id: cleanUid,
     name: clampStr(cloud.name, 100, 'Guru EduRun'),
     email: clampStr(cloud.email, 160, 'guru@edurun.id'),
@@ -288,6 +474,8 @@ export function cloudProfileToTeacherProfile(
       venue: sanitizeVenue(cloud.defaultVenue),
     },
   };
+  cacheTeacherProfileLocally(profile);
+  return profile;
 }
 
 export async function updateTeacherCloudProfileFull(
@@ -321,8 +509,9 @@ export async function updateTeacherCloudProfileFull(
       updatedAt: serverTimestamp(),
     });
     saveLocalExtraSettings(cleanUid, params.defaultSettings);
+    invalidateTeacherProfileCloudCache(cleanUid);
 
-    return {
+    const updatedProfile: TeacherProfile = {
       id: cleanUid,
       name: safeName,
       email: clampStr(params.email, 160, 'guru@edurun.id'),
@@ -335,6 +524,8 @@ export async function updateTeacherCloudProfileFull(
         timePerQuestion: safeTime,
       },
     };
+    cacheTeacherProfileLocally(updatedProfile);
+    return updatedProfile;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -387,15 +578,32 @@ export async function syncQuestionBankToCloud(
   try {
     // Check existing packs so we preserve createdAt on updates and delete unused trailing packs
     const existingSnap = await getDocs(
-      query(collection(db, 'teachers', cleanUid, 'questionPacks'), where('ownerId', '==', cleanUid))
+      query(
+        collection(db, 'teachers', cleanUid, 'questionPacks'),
+        where('ownerId', '==', cleanUid),
+        limit(15)
+      )
     );
     const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+
+    const cacheQuestions: CompactCloudQuestion[] = [];
+    const cachePacks: QuestionPackSummaryDoc[] = [];
 
     for (let packIndex = 0; packIndex < chunks.length; packIndex++) {
       const packId = `pack-${packIndex}`;
       const packQuestions = chunks[packIndex];
       const approxBytes = Math.min(240000, estimateBytes(packQuestions) + 180);
       totalBytes += approxBytes;
+
+      cacheQuestions.push(...packQuestions);
+      cachePacks.push({
+        id: packId,
+        packIndex,
+        questionCount: packQuestions.length,
+        approxBytes,
+        subjects: Array.from(new Set(packQuestions.map((q) => q.subject).filter(Boolean))).slice(0, 6),
+        updatedAtMs: Date.now(),
+      });
 
       const packRef = doc(db, 'teachers', cleanUid, 'questionPacks', packId);
       if (existingIds.has(packId)) {
@@ -424,6 +632,13 @@ export async function syncQuestionBankToCloud(
       await deleteDoc(doc(db, 'teachers', cleanUid, 'questionPacks', staleId));
     }
 
+    writeQuestionBankCache(cleanUid, {
+      questions: cacheQuestions,
+      packs: cachePacks,
+      packCount: cachePacks.length,
+      totalBytes,
+    });
+
     return {
       packCount: chunks.length,
       savedQuestions: capped.length,
@@ -434,18 +649,26 @@ export async function syncQuestionBankToCloud(
   }
 }
 
-export async function loadQuestionBankFromCloud(uid: string): Promise<{
-  questions: CompactCloudQuestion[];
-  packs: QuestionPackSummaryDoc[];
-  packCount: number;
-  totalBytes: number;
-}> {
+export async function loadQuestionBankFromCloud(
+  uid: string,
+  forceRefresh = false
+): Promise<CachedQuestionBankPayload> {
   const cleanUid = sanitizeDocId(uid);
+  if (!forceRefresh) {
+    const cached = readQuestionBankCache(cleanUid);
+    if (cached) {
+      return cached;
+    }
+  }
   const colPath = `teachers/${cleanUid}/questionPacks`;
 
   try {
     const snap = await getDocs(
-      query(collection(db, 'teachers', cleanUid, 'questionPacks'), where('ownerId', '==', cleanUid))
+      query(
+        collection(db, 'teachers', cleanUid, 'questionPacks'),
+        where('ownerId', '==', cleanUid),
+        limit(15)
+      )
     );
     const rawPacks = snap.docs
       .map((d) => {
@@ -487,7 +710,9 @@ export async function loadQuestionBankFromCloud(uid: string): Promise<{
         updatedAtMs: p.updatedAtMs,
       });
     }
-    return { questions, packs, packCount: packs.length, totalBytes };
+    const payload = { questions, packs, packCount: packs.length, totalBytes };
+    writeQuestionBankCache(cleanUid, payload);
+    return payload;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, colPath);
   }
@@ -588,7 +813,11 @@ export async function loadMatchArchivesFromCloud(uid: string): Promise<MatchArch
 
   try {
     const snap = await getDocs(
-      query(collection(db, 'teachers', cleanUid, 'matchArchives'), where('ownerId', '==', cleanUid))
+      query(
+        collection(db, 'teachers', cleanUid, 'matchArchives'),
+        where('ownerId', '==', cleanUid),
+        limit(50)
+      )
     );
 
     return snap.docs
@@ -695,6 +924,7 @@ export async function deleteQuestionPackFromCloud(uid: string, packId: string): 
   const path = `teachers/${cleanUid}/questionPacks/${cleanPackId}`;
   try {
     await deleteDoc(doc(db, 'teachers', cleanUid, 'questionPacks', cleanPackId));
+    invalidateQuestionBankCache(cleanUid);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -715,6 +945,7 @@ export async function deleteMultipleQuestionPacksFromCloud(
       batch.delete(doc(db, 'teachers', cleanUid, 'questionPacks', id));
     }
     await batch.commit();
+    invalidateQuestionBankCache(cleanUid);
     return unique.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, colPath);
@@ -722,7 +953,7 @@ export async function deleteMultipleQuestionPacksFromCloud(
 }
 
 export async function deleteAllQuestionPacksFromCloud(uid: string): Promise<number> {
-  const bank = await loadQuestionBankFromCloud(uid);
+  const bank = await loadQuestionBankFromCloud(uid, true);
   if (bank.packs.length === 0) return 0;
   return deleteMultipleQuestionPacksFromCloud(
     uid,
@@ -749,6 +980,7 @@ export async function clearAllTeacherCloudData(
       overview.archives.map((a) => a.id)
     ),
   ]);
+  invalidateQuestionBankCache(uid);
   return { deletedPacks, deletedArchives, freedBytes };
 }
 
@@ -759,11 +991,14 @@ export async function loadSparkStorageOverview(uid: string): Promise<SparkStorag
   try {
     const [profileSnap, packData, archives] = await Promise.all([
       getDoc(doc(db, 'teachers', cleanUid)),
-      loadQuestionBankFromCloud(cleanUid),
+      loadQuestionBankFromCloud(cleanUid, true),
       loadMatchArchivesFromCloud(cleanUid),
     ]);
 
     const profile = profileSnap.exists() ? (profileSnap.data() as TeacherCloudProfileDoc) : null;
+    if (profile) {
+      writeTeacherProfileCloudCache(cleanUid, profile);
+    }
     const archiveBytes = archives.reduce((sum, a) => sum + (a.approxBytes || 1200), 0);
     const totalApproxBytes = 600 + packData.totalBytes + archiveBytes;
     const percentOfSpark1GiB = Number(((totalApproxBytes / SPARK_FREE_STORAGE_BYTES) * 100).toFixed(4));
@@ -829,13 +1064,13 @@ export interface AdminGlobalOverview {
 export async function loadAllTeachersCloudOverview(): Promise<AdminGlobalOverview> {
   const teachersPath = 'teachers';
   try {
-    const snap = await getDocs(collection(db, 'teachers'));
+    const snap = await getDocs(query(collection(db, 'teachers'), limit(100)));
     const teachers: AdminTeacherCloudSummary[] = await Promise.all(
       snap.docs.map(async (d) => {
         const uid = d.id;
         const data = d.data() as Partial<TeacherCloudProfileDoc>;
         const [packData, archives] = await Promise.all([
-          loadQuestionBankFromCloud(uid),
+          loadQuestionBankFromCloud(uid, true),
           loadMatchArchivesFromCloud(uid),
         ]);
         const archiveBytes = archives.reduce((sum, a) => sum + (a.approxBytes || 1200), 0);

@@ -735,13 +735,13 @@ export const StadiumArena3D = memo(function StadiumArena3D({
         if (showcaseMode) {
           const speedRate =
             p.effectState === 'boost'
-              ? 0.0068
+              ? 0.0136
               : p.effectState === 'penalty'
-              ? 0.001
-              : 0.0032 + (p.lane % 4) * 0.0003;
+              ? 0.0018
+              : 0.0064 + (p.lane % 4) * 0.0006;
           entry.renderProgress = (elapsed * speedRate + p.lane * 0.014) % 1;
         } else if (useDirectPhysics && liveRoom && rawParts && rawParts[i]) {
-          // True 60 FPS zero-allocation physics directly from Firestore authoritative anchors (zero 10Hz timer judder!)
+          // True 60 FPS zero-allocation physics directly from authoritative anchors (zero 10Hz timer judder!)
           const phys = evaluateParticipantPhysics(rawParts[i], liveRoom, smoothNowMs, _physOut);
           liveEffect = phys.effectState;
           const targetProg = phys.progress;
@@ -749,7 +749,7 @@ export const StadiumArena3D = memo(function StadiumArena3D({
           if (status === 'waiting' || status === 'countdown' || Math.abs(diff) > 0.08) {
             entry.renderProgress = targetProg;
           } else if (Math.abs(diff) > 0.000001) {
-            // Smoothly absorb discrete +5m boost jumps while tracking continuous velocity with zero lag
+            // Smoothly absorb discrete +10m boost jumps while tracking continuous velocity with zero lag
             entry.renderProgress = THREE.MathUtils.damp(entry.renderProgress, targetProg, 16, dt);
           }
         } else {

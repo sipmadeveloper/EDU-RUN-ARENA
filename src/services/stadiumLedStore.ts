@@ -1,12 +1,18 @@
 import {
   doc,
   getDoc,
-  onSnapshot,
   serverTimestamp,
   setDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreQuotaError,
+  isFirestoreQuotaExhausted,
+  markFirestoreQuotaExhausted,
+  OperationType,
+} from '../firebase';
 
 export type StadiumLedSlideType = 'text' | 'image';
 
@@ -39,6 +45,8 @@ export const MAX_LED_SLIDES = 10;
 export const MAX_LED_DOC_BYTES = 320_000; // Hard cap: 320 KB (<0.03% of Spark 1 GiB quota)
 export const MAX_SPONSOR_IMAGE_BYTES = 32_768; // Hard cap: 32 KB per uploaded sponsor banner
 const LOCAL_CACHE_KEY = 'edurun_stadium_led_config_v1';
+const LOCAL_CACHE_AT_KEY = 'edurun_stadium_led_cached_at_v1';
+const LED_FETCH_TTL_MS = 30 * 60 * 1000; // Refresh from Firestore at most once every 30 minutes
 
 export const DEFAULT_STADIUM_LED_CONFIG: StadiumLedConfig = {
   enabled: true,
@@ -179,6 +187,29 @@ export function normalizeStadiumLedConfig(raw: unknown): StadiumLedConfig {
   };
 }
 
+const ledConfigListeners = new Set<(config: StadiumLedConfig) => void>();
+let inFlightLedFetch: Promise<StadiumLedConfig> | null = null;
+
+function notifyLedConfigListeners(cfg: StadiumLedConfig) {
+  for (const listener of ledConfigListeners) {
+    try {
+      listener(cfg);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function hasFreshLocalCache(): boolean {
+  try {
+    const raw = localStorage.getItem(LOCAL_CACHE_KEY);
+    const ts = Number(localStorage.getItem(LOCAL_CACHE_AT_KEY) || 0);
+    return Boolean(raw && ts > 0 && Date.now() - ts < LED_FETCH_TTL_MS);
+  } catch {
+    return false;
+  }
+}
+
 export function getCachedStadiumLedConfig(): StadiumLedConfig {
   try {
     const raw = localStorage.getItem(LOCAL_CACHE_KEY);
@@ -192,47 +223,59 @@ export function getCachedStadiumLedConfig(): StadiumLedConfig {
 function writeLocalCache(cfg: StadiumLedConfig) {
   try {
     localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(cfg));
+    localStorage.setItem(LOCAL_CACHE_AT_KEY, String(Date.now()));
   } catch {
     // ignore quota errors in private browsing
   }
 }
 
-export async function loadStadiumLedConfig(): Promise<StadiumLedConfig> {
-  try {
-    const snap = await getDoc(doc(db, 'settings', 'stadiumLed'));
-    if (!snap.exists()) {
-      return normalizeStadiumLedConfig(DEFAULT_STADIUM_LED_CONFIG);
-    }
-    const cfg = normalizeStadiumLedConfig(snap.data());
-    writeLocalCache(cfg);
-    return cfg;
-  } catch {
-    // Fallback cleanly to local cache or default config so 3D stadium never crashes offline
+export async function loadStadiumLedConfig(forceRefresh = false): Promise<StadiumLedConfig> {
+  if (!forceRefresh && hasFreshLocalCache()) {
     return getCachedStadiumLedConfig();
   }
+  if (isFirestoreQuotaExhausted()) {
+    return getCachedStadiumLedConfig();
+  }
+  if (inFlightLedFetch && !forceRefresh) {
+    return inFlightLedFetch;
+  }
+
+  inFlightLedFetch = (async () => {
+    try {
+      const snap = await getDoc(doc(db, 'settings', 'stadiumLed'));
+      if (!snap.exists()) {
+        const fallback = normalizeStadiumLedConfig(DEFAULT_STADIUM_LED_CONFIG);
+        writeLocalCache(fallback);
+        notifyLedConfigListeners(fallback);
+        return fallback;
+      }
+      const cfg = normalizeStadiumLedConfig(snap.data());
+      writeLocalCache(cfg);
+      notifyLedConfigListeners(cfg);
+      return cfg;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExhausted(err instanceof Error ? err.message : String(err));
+      }
+      // Fallback cleanly to local cache or default config so 3D stadium never crashes offline
+      return getCachedStadiumLedConfig();
+    } finally {
+      inFlightLedFetch = null;
+    }
+  })();
+
+  return inFlightLedFetch;
 }
 
 export function subscribeStadiumLedConfig(
   onConfig: (config: StadiumLedConfig) => void
 ): Unsubscribe {
   onConfig(getCachedStadiumLedConfig());
-  const ref = doc(db, 'settings', 'stadiumLed');
-  return onSnapshot(
-    ref,
-    (snap) => {
-      if (snap.exists()) {
-        const cfg = normalizeStadiumLedConfig(snap.data());
-        writeLocalCache(cfg);
-        onConfig(cfg);
-      } else {
-        onConfig(normalizeStadiumLedConfig(DEFAULT_STADIUM_LED_CONFIG));
-      }
-    },
-    () => {
-      // Keep rendering smoothly with cached/default LED ticker if offline
-      onConfig(getCachedStadiumLedConfig());
-    }
-  );
+  ledConfigListeners.add(onConfig);
+  void loadStadiumLedConfig(false);
+  return () => {
+    ledConfigListeners.delete(onConfig);
+  };
 }
 
 export async function saveStadiumLedConfig(
@@ -291,6 +334,7 @@ export async function saveStadiumLedConfig(
       updatedAtMs: Date.now(),
     };
     writeLocalCache(saved);
+    notifyLedConfigListeners(saved);
     return saved;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, STADIUM_LED_DOC_PATH);

@@ -1,4 +1,9 @@
 import type { RunnerEffectState } from '../types/game';
+import {
+  isFirestoreQuotaError,
+  isFirestoreQuotaExhausted,
+  markFirestoreQuotaExhausted,
+} from '../firebase';
 
 export interface PositionSyncSnapshot {
   distance: number;
@@ -192,9 +197,19 @@ async function executeWrite(
     }
     state.consecutiveErrors = 0;
     state.lastWriteAtMs = Math.max(state.lastWriteAtMs, doneMs);
-  } catch {
-    state.consecutiveErrors = Math.min(6, state.consecutiveErrors + 1);
-    state.lastWriteAtMs = Math.max(state.lastWriteAtMs, Date.now());
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExhausted(err instanceof Error ? err.message : String(err));
+      state.terminal = true;
+      state.pending = null;
+      if (state.timerId !== null) {
+        clearTimeout(state.timerId);
+        state.timerId = null;
+      }
+    } else {
+      state.consecutiveErrors = Math.min(6, state.consecutiveErrors + 1);
+      state.lastWriteAtMs = Math.max(state.lastWriteAtMs, Date.now());
+    }
   } finally {
     state.inFlight = false;
     const current = limiterByKey.get(key);
@@ -226,7 +241,12 @@ export function scheduleRateLimitedPositionWrite(
   const now = Date.now();
   const state = getOrCreateState(key, now);
 
-  if (state.terminal) {
+  if (state.terminal || isFirestoreQuotaExhausted()) {
+    if (state.timerId !== null) {
+      clearTimeout(state.timerId);
+      state.timerId = null;
+    }
+    state.pending = null;
     return 'ignored_terminal';
   }
 

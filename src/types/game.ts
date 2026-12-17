@@ -294,7 +294,7 @@ export interface RoomSettings {
   questionCount: number; // 1..50, default 50
   maxPlayers: number; // 2..30
   timePerQuestion: number; // seconds, e.g. 20
-  baseSpeed: number; // m/s on track, e.g. 3
+  baseSpeed: number; // m/s on track, default 6
   boostDuration: number; // seconds, default 15
   penaltyDuration: number; // seconds, default 30
   allowShortAnswer: boolean;

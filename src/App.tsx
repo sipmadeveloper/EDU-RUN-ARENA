@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { auth, clearDriveAccessToken } from './firebase';
+import { auth, clearDriveAccessToken, isFirestoreQuotaExhausted } from './firebase';
 import {
+  buildFallbackTeacherProfileFromAuth,
   cloudProfileToTeacherProfile,
   ensureTeacherCloudProfile,
 } from './services/firebaseCloudStore';
@@ -144,7 +145,7 @@ export default function App() {
     [clearTransitionTimers]
   );
 
-  // Restore teacher session automatically from Firebase Auth
+  // Restore teacher session immediately from Firebase Auth + local cache (survives Firestore quota/offline)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (!user) {
@@ -152,12 +153,20 @@ export default function App() {
         setTeacherProfile(null);
         return;
       }
+      const fallbackProfile = buildFallbackTeacherProfileFromAuth(user, null);
+      setTeacherToken(user.uid);
+      setTeacherProfile((prev) => (prev && prev.id === user.uid ? prev : fallbackProfile));
+
+      if (isFirestoreQuotaExhausted()) {
+        return;
+      }
       try {
-        const cloudProfile = await ensureTeacherCloudProfile(user, null);
-        setTeacherToken(user.uid);
-        setTeacherProfile(cloudProfileToTeacherProfile(user.uid, cloudProfile));
+        const cloudProfile = await ensureTeacherCloudProfile(user, fallbackProfile);
+        if (auth.currentUser?.uid === user.uid) {
+          setTeacherProfile(cloudProfileToTeacherProfile(user.uid, cloudProfile));
+        }
       } catch {
-        // Ignore transient network errors; user can re-sign in via Portal Guru
+        // Keep active auth session + cached profile intact even if Firestore read quota is reached
       }
     });
     return () => unsub();

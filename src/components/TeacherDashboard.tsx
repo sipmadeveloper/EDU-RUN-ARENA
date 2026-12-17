@@ -833,7 +833,7 @@ export function TeacherDashboard({
                   <input
                     type="number"
                     min={1.5}
-                    max={15}
+                    max={24}
                     step={0.5}
                     value={rmSettings.baseSpeed}
                     onChange={(e) =>
@@ -1699,7 +1699,7 @@ export function TeacherDashboard({
                   <input
                     type="number"
                     min={1.5}
-                    max={15}
+                    max={24}
                     step={0.5}
                     value={defaultCfg.baseSpeed}
                     onChange={(e) =>

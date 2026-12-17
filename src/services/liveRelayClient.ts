@@ -55,6 +55,34 @@ let pingTimer: number | null = null;
 let reconnectAttempt = 0;
 let networkHooksRegistered = false;
 let clockCallbackGlobal: ((offsetMs: number, rttMs: number) => void) | null = null;
+const relayConnectionListeners = new Set<(connected: boolean) => void>();
+
+export function isRelayConnected(): boolean {
+  return Boolean(ws && ws.readyState === WebSocket.OPEN);
+}
+
+function notifyRelayConnectionListeners() {
+  const connected = isRelayConnected();
+  for (const listener of relayConnectionListeners) {
+    try {
+      listener(connected);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeRelayConnection(listener: (connected: boolean) => void): () => void {
+  relayConnectionListeners.add(listener);
+  try {
+    listener(isRelayConnected());
+  } catch {
+    // ignore listener errors
+  }
+  return () => {
+    relayConnectionListeners.delete(listener);
+  };
+}
 
 function buildWsUrl(): string | null {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return null;
@@ -149,6 +177,7 @@ function ensureConnected() {
         return;
       }
       reconnectAttempt = 0;
+      notifyRelayConnectionListeners();
       flushSubscriptionsAndQueue();
       if (pingTimer !== null) window.clearInterval(pingTimer);
       pingTimer = window.setInterval(() => {
@@ -221,6 +250,7 @@ function ensureConnected() {
         window.clearInterval(pingTimer);
         pingTimer = null;
       }
+      notifyRelayConnectionListeners();
       scheduleReconnect();
     };
 
@@ -327,6 +357,7 @@ export function subscribeRelayRoom(
         }
         ws = null;
       }
+      notifyRelayConnectionListeners();
     }
   };
 }
